@@ -98,6 +98,18 @@ class ProcessorOfflineLoadingContractTests(unittest.TestCase):
             [keyword.arg for keyword in processor_calls[0].keywords],
         )
 
+    def test_collator_honors_configured_image_size(self):
+        source = (
+            PROJECT_ROOT / "data" / "collators.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn(
+            'self.image_size = getattr(image_transform, "image_size", 336)',
+            source,
+        )
+        self.assertIn("img.resize(", source)
+        self.assertIn("(self.image_size, self.image_size)", source)
+
 
 if __name__ == "__main__":
     unittest.main()

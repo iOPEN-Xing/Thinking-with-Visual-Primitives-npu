@@ -36,9 +36,13 @@ from utils.runtime import (
     wrap_model,
 )
 from utils.training import (
+    accumulation_sync_context,
+    accumulation_window_size,
     optimizer_steps_per_epoch,
     save_pretrained_if_main,
     set_dataloader_epoch,
+    should_step_optimizer,
+    validate_nonempty_dataset,
 )
 
 
@@ -48,9 +52,30 @@ class RFTDataset(Dataset):
     def __init__(self, jsonl_path: str, min_reward: float = 0.5):
         self.samples = []
         with open(jsonl_path, "r", encoding="utf-8") as f:
-            for line in f:
+            for line_number, line in enumerate(f, start=1):
                 item = json.loads(line.strip())
                 if item.get("avg_reward", 0) >= min_reward:
+                    metadata = item.get("metadata", {})
+                    question = item.get("question") or metadata.get("question")
+                    image_path = item.get("image_path") or metadata.get(
+                        "image_path"
+                    )
+                    if not question or not image_path:
+                        raise ValueError(
+                            f"RFT record {line_number} in {jsonl_path} lacks "
+                            "question/image_path. Regenerate it with the current "
+                            "unified/generate_rft_data.py."
+                        )
+                    resolved_image_path = Path(image_path)
+                    if not resolved_image_path.is_absolute():
+                        resolved_image_path = PROJECT_ROOT / resolved_image_path
+                    if not resolved_image_path.is_file():
+                        raise FileNotFoundError(
+                            "Missing image for vision-language training: "
+                            f"{resolved_image_path} (RFT record {line_number})."
+                        )
+                    item["question"] = question
+                    item["image_path"] = str(resolved_image_path)
                     self.samples.append(item)
 
     def __len__(self):
@@ -59,7 +84,10 @@ class RFTDataset(Dataset):
     def __getitem__(self, idx):
         item = self.samples[idx]
         return {
-            "text": item["text"],
+            "image_path": item["image_path"],
+            "question": item["question"],
+            "thinking": "",
+            "answer": item["text"],
             "metadata": item.get("metadata", {}),
         }
 
@@ -136,6 +164,10 @@ def main():
     tokenizer = model.tokenizer
 
     dataset = RFTDataset(cfg["rft_data_path"], min_reward=cfg.get("min_reward", 0.5))
+    validate_nonempty_dataset(
+        dataset,
+        f"RFT dataset {cfg['rft_data_path']} after min_reward filtering",
+    )
     collator = ConversationCollator(
         tokenizer=tokenizer,
         image_transform=ImageTransform(cfg.get("image_size", 448)),
@@ -187,23 +219,35 @@ def main():
             disable=not runtime.is_main_process,
         )
         for step, batch in enumerate(pbar):
+            synchronize_gradients = should_step_optimizer(
+                step,
+                len(dataloader),
+                grad_accum,
+            )
+            loss_divisor = accumulation_window_size(
+                step,
+                len(dataloader),
+                grad_accum,
+            )
             batch = move_tensors_to_device(batch, device)
             model_inputs = {
                 k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
             }
-            outputs = model(**model_inputs)
-            loss = outputs.loss / grad_accum
-            loss.backward()
+            with accumulation_sync_context(model, synchronize_gradients):
+                outputs = model(**model_inputs)
+                raw_loss = outputs.loss
+                (raw_loss / loss_divisor).backward()
 
-            if (step + 1) % grad_accum == 0 or (step + 1) == len(dataloader):
+            if synchronize_gradients:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
 
-            total_loss += loss.item() * grad_accum
+            raw_loss_value = raw_loss.item()
+            total_loss += raw_loss_value
             if runtime.is_main_process:
-                pbar.set_postfix({"loss": loss.item() * grad_accum})
+                pbar.set_postfix({"loss": raw_loss_value})
 
         avg_loss = total_loss / len(dataloader)
         if runtime.is_main_process:

@@ -86,10 +86,57 @@ class AdvancedTrainingEntrypointContractTests(unittest.TestCase):
         self.assertNotIn('device: str = "cuda"', source)
         self.assertIn("next(unwrap_model(model).parameters()).device", source)
 
+    def test_visual_grpo_rejects_unsupported_batch_and_group_sizes(self):
+        source = (PROJECT_ROOT / "rl/grpo_trainer.py").read_text(encoding="utf-8")
+
+        self.assertIn("group_size must be at least 2", source)
+        self.assertIn("visual GRPO currently requires batch_size=1", source)
+        self.assertIn("reward_fns must not be empty", source)
+
+    def test_grpo_backpropagates_each_rollout_before_next_ddp_forward(self):
+        source = (PROJECT_ROOT / "rl/grpo_trainer.py").read_text(encoding="utf-8")
+
+        self.assertIn("accumulation_sync_context(", source)
+        self.assertIn("per_rollout_loss.backward()", source)
+        self.assertNotIn("seq_log_probs_list = []", source)
+
     def test_visual_primitive_save_unwraps_inner_vlm(self):
         source = (PROJECT_ROOT / "model/vl_model.py").read_text(encoding="utf-8")
 
         self.assertIn("unwrap_model(self.vlm).save_pretrained(", source)
+
+    def test_rft_generation_preserves_original_visual_prompt(self):
+        generation_source = (
+            PROJECT_ROOT / "unified" / "generate_rft_data.py"
+        ).read_text(encoding="utf-8")
+        training_source = (
+            PROJECT_ROOT / "unified" / "train_rft.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn('"image_path": meta.get("image_path")', generation_source)
+        self.assertIn('"question": meta.get("question")', generation_source)
+        self.assertIn('"--coco_image_root"', generation_source)
+        self.assertIn('"--image_size"', generation_source)
+        self.assertIn("ImageTransform(args.image_size)", generation_source)
+        self.assertIn("extra_generation_inputs", generation_source)
+        self.assertIn("validate_nonempty_dataset(", generation_source)
+        self.assertIn('"image_path": item["image_path"]', training_source)
+        self.assertIn('"question": item["question"]', training_source)
+        self.assertIn('"answer": item["text"]', training_source)
+
+    def test_visual_datasets_and_collator_fail_on_missing_images(self):
+        sft_dataset = (
+            PROJECT_ROOT / "data" / "datasets_sft.py"
+        ).read_text(encoding="utf-8")
+        pretrain_dataset = (
+            PROJECT_ROOT / "data" / "datasets_pretrain.py"
+        ).read_text(encoding="utf-8")
+        collator = (
+            PROJECT_ROOT / "data" / "collators.py"
+        ).read_text(encoding="utf-8")
+
+        for source in (sft_dataset, pretrain_dataset, collator):
+            self.assertIn("Missing image for vision-language training", source)
 
 
 if __name__ == "__main__":

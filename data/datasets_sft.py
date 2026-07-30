@@ -27,12 +27,24 @@ class JSONLSFTDataset(Dataset):
     def __getitem__(self, idx):
         item = self.samples[idx]
         image_rel = item.get("image", "")
+        if not image_rel:
+            raise ValueError(
+                "Missing image for vision-language training in "
+                f"{self.jsonl_path} record {idx}."
+            )
         image_path = self.image_root / image_rel
+        if not image_path.is_file():
+            raise FileNotFoundError(
+                "Missing image for vision-language training: "
+                f"{image_path} (dataset={self.jsonl_path}, record={idx})."
+            )
 
         # Build metadata from task-specific fields
         metadata = {
             "task_type": self.task_type,
             "image": image_rel,
+            "image_path": str(image_path),
+            "question": item.get("question", ""),
         }
         if "count" in item:
             metadata["count"] = item["count"]
@@ -48,7 +60,7 @@ class JSONLSFTDataset(Dataset):
             metadata["points"] = item["points"]
 
         return {
-            "image_path": str(image_path) if image_path.exists() else None,
+            "image_path": str(image_path),
             "question": item.get("question", ""),
             "thinking": item.get("thinking", ""),
             "answer": item.get("answer", ""),

@@ -31,17 +31,23 @@ from utils.checkpoint import load_checkpoint
 from utils.runtime import (
     configure_offline_environment,
     create_distributed_sampler,
+    distributed_any,
     empty_device_cache,
     finish_runtime,
     initialize_runtime,
     move_tensors_to_device,
+    unwrap_model,
     validate_quantization,
     wrap_model,
 )
 from utils.training import (
+    accumulation_sync_context,
+    accumulation_window_size,
     optimizer_steps_per_epoch,
     save_pretrained_if_main,
     set_dataloader_epoch,
+    should_step_optimizer,
+    validate_nonempty_dataset,
 )
 
 
@@ -195,6 +201,7 @@ def build_dataloader(cfg: dict, tokenizer, runtime):
         )
     else:
         raise ValueError(f"Unknown dataset_type: {ds_type}")
+    validate_nonempty_dataset(dataset, f"{ds_type} pretraining dataset")
 
     transform = ImageTransform(image_size=cfg.get("image_size", 448))
     collator = ConversationCollator(
@@ -241,7 +248,10 @@ def train_one_epoch(
     total_loss = 0.0
     num_batches = 0
     nan_streak = 0          # consecutive NaN losses
-    batch_has_nan = False   # whether current batch triggered NaN
+    training_batch_count = min(
+        len(dataloader),
+        max_batches if max_batches is not None else len(dataloader),
+    )
 
     pbar = tqdm(
         dataloader,
@@ -249,89 +259,127 @@ def train_one_epoch(
         disable=not runtime.is_main_process,
     )
     for step, batch in enumerate(pbar):
-        is_last_batch = (step + 1) == len(dataloader) or (
-            max_batches is not None and (step + 1) >= max_batches
+        synchronize_gradients = should_step_optimizer(
+            step,
+            training_batch_count,
+            grad_accum,
+        )
+        loss_divisor = accumulation_window_size(
+            step,
+            training_batch_count,
+            grad_accum,
         )
         # Move all tensor items to device and pass to model
         batch = move_tensors_to_device(batch, runtime.device)
         model_inputs = {
             k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
         }
-        outputs = model(**model_inputs)
-        loss = outputs.loss
-
-        # ---- NaN loss handling: skip batch, but diagnose on first occurrence ----
-        if not torch.isfinite(loss):
-            nan_streak += 1
-            batch_has_nan = True
-            logger.error(
-                f"Epoch {epoch} Step {step+1}: loss is nan/inf (streak={nan_streak})"
+        with accumulation_sync_context(model, synchronize_gradients):
+            outputs = model(**model_inputs)
+            raw_loss = outputs.loss
+            local_nonfinite_loss = not bool(torch.isfinite(raw_loss).item())
+            any_nonfinite_loss = distributed_any(
+                local_nonfinite_loss,
+                runtime,
             )
-            if nan_streak == 1 or nan_streak % 10 == 0:
-                # Run diagnosis only occasionally to avoid flooding logs
-                try:
-                    diagnose_nan_in_model(model, model_inputs, logger)
-                except Exception as diag_err:
-                    logger.error(f"NaN diagnosis failed: {diag_err}")
-            if nan_streak >= 50:
-                raise RuntimeError(
-                    f"Training diverged: {nan_streak} consecutive NaN losses. Stopping."
-                )
-            # Skip backward/step for this batch
-            if (step + 1) % grad_accum == 0 or is_last_batch:
+
+            # A rank that skips backward while its peers enter DDP backward can
+            # deadlock HCCL. All ranks therefore make the same fail/continue
+            # decision before backward.
+            if any_nonfinite_loss:
+                nan_streak += 1
+                if local_nonfinite_loss:
+                    logger.error(
+                        f"Epoch {epoch} Step {step+1}: local loss is nan/inf "
+                        f"(streak={nan_streak}, rank={runtime.rank})"
+                    )
+                else:
+                    logger.error(
+                        f"Epoch {epoch} Step {step+1}: another rank reported "
+                        "a nan/inf loss"
+                    )
                 optimizer.zero_grad()
-            if max_batches is not None:
-                raise RuntimeError(
-                    "Smoke test produced non-finite loss; inspect train.log "
-                    "and the NaN diagnostic above."
-                )
-            if is_last_batch:
-                break
-            continue
-        else:
+                if runtime.distributed:
+                    raise RuntimeError(
+                        "Distributed training stopped because at least one rank "
+                        "produced a non-finite loss. Re-run the failing setup on "
+                        "one NPU with ASCEND_LAUNCH_BLOCKING=1 for diagnosis."
+                    )
+                if nan_streak == 1 or nan_streak % 10 == 0:
+                    try:
+                        diagnose_nan_in_model(
+                            unwrap_model(model),
+                            model_inputs,
+                            logger,
+                        )
+                    except Exception as diag_err:
+                        logger.error(f"NaN diagnosis failed: {diag_err}")
+                if nan_streak >= 50:
+                    raise RuntimeError(
+                        f"Training diverged: {nan_streak} consecutive NaN "
+                        "losses. Stopping."
+                    )
+                if max_batches is not None:
+                    raise RuntimeError(
+                        "Smoke test produced non-finite loss; inspect train.log "
+                        "and the NaN diagnostic above."
+                    )
+                if step + 1 == training_batch_count:
+                    break
+                continue
+
             nan_streak = 0
-            batch_has_nan = False
+            loss = raw_loss / loss_divisor
+            loss.float().backward()
 
-        loss = loss / grad_accum
-        # Compute backward in fp32 to avoid bf16 numerical instability
-        loss.float().backward()
-
-        if (step + 1) % grad_accum == 0 or is_last_batch:
+        if synchronize_gradients:
             # Check for nan gradients before stepping
-            has_nan_grad = False
+            local_nan_grad = False
             bad_param_name = None
             for name, p in model.named_parameters():
                 if p.grad is not None and not torch.isfinite(p.grad).all():
-                    has_nan_grad = True
+                    local_nan_grad = True
                     bad_param_name = name
                     break
+            any_nan_grad = distributed_any(local_nan_grad, runtime)
 
-            if has_nan_grad:
-                logger.error(
-                    f"Epoch {epoch} Step {step+1}: NaN/Inf gradient in '{bad_param_name}' — "
-                    "skipping step and zeroing gradients"
-                )
+            if any_nan_grad:
+                if local_nan_grad:
+                    logger.error(
+                        f"Epoch {epoch} Step {step+1}: NaN/Inf gradient in "
+                        f"'{bad_param_name}' — skipping step and zeroing gradients"
+                    )
+                else:
+                    logger.error(
+                        f"Epoch {epoch} Step {step+1}: another rank reported "
+                        "a NaN/Inf gradient — skipping the optimizer step"
+                    )
                 optimizer.zero_grad()
                 if max_batches is not None:
                     raise RuntimeError(
                         "Smoke test produced non-finite gradients in "
-                        f"'{bad_param_name}'; inspect train.log."
+                        f"'{bad_param_name or 'another rank'}'; inspect train.log."
                     )
             else:
-                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    model.parameters(),
+                    max_grad_norm,
+                )
                 if grad_norm > max_grad_norm * 0.9:
                     logger.warning(
-                        f"Epoch {epoch} Step {step+1}: grad_norm={grad_norm:.2f} is close to clip threshold"
+                        f"Epoch {epoch} Step {step+1}: grad_norm={grad_norm:.2f} "
+                        "is close to clip threshold"
                     )
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
 
-        total_loss += loss.item() * grad_accum
+        raw_loss_value = raw_loss.item()
+        total_loss += raw_loss_value
         num_batches += 1
         if runtime.is_main_process:
             pbar.set_postfix({
-                "loss": loss.item() * grad_accum,
+                "loss": raw_loss_value,
                 "lr": scheduler.get_last_lr()[0],
             })
 
@@ -339,18 +387,18 @@ def train_one_epoch(
         if (step + 1) % log_every == 0:
             current_loss = total_loss / max(num_batches, 1)
             lr = scheduler.get_last_lr()[0]
-            msg = f"Epoch {epoch} Step {step+1}/{len(dataloader)} | loss={loss.item() * grad_accum:.4f} | avg_loss={current_loss:.4f} | lr={lr:.2e}"
+            msg = f"Epoch {epoch} Step {step+1}/{training_batch_count} | loss={raw_loss_value:.4f} | avg_loss={current_loss:.4f} | lr={lr:.2e}"
             if runtime.is_main_process:
                 logger.info(msg)
             if wandb_run is not None:
                 wandb_run.log({
-                    "train/loss": loss.item() * grad_accum,
+                    "train/loss": raw_loss_value,
                     "train/avg_loss": current_loss,
                     "train/lr": lr,
                     "train/step": step + 1,
                     "train/epoch": epoch,
                 })
-        if is_last_batch:
+        if step + 1 == training_batch_count:
             break
 
     avg_loss = total_loss / max(num_batches, 1)

@@ -39,9 +39,13 @@ from utils.runtime import (
     wrap_model,
 )
 from utils.training import (
+    accumulation_sync_context,
+    accumulation_window_size,
     optimizer_steps_per_epoch,
     save_pretrained_if_main,
     set_dataloader_epoch,
+    should_step_optimizer,
+    validate_nonempty_dataset,
 )
 
 
@@ -108,6 +112,7 @@ def build_dataloader(cfg: dict, tokenizer, runtime):
             image_root=ds_cfg.get("image_root"),
             task_type=ds_cfg["task_type"],
         )
+        validate_nonempty_dataset(ds, f"SFT dataset {ds_cfg['path']}")
         datasets.append(ds)
         weights.append(ds_cfg.get("weight", 1.0))
 
@@ -162,6 +167,7 @@ def train_one_epoch(
     model.train()
     total_loss = 0.0
     num_batches = 0
+    training_batch_count = len(dataloader)
 
     pbar = tqdm(
         dataloader,
@@ -169,25 +175,37 @@ def train_one_epoch(
         disable=not runtime.is_main_process,
     )
     for step, batch in enumerate(pbar):
+        synchronize_gradients = should_step_optimizer(
+            step,
+            training_batch_count,
+            grad_accum,
+        )
+        loss_divisor = accumulation_window_size(
+            step,
+            training_batch_count,
+            grad_accum,
+        )
         batch = move_tensors_to_device(batch, runtime.device)
         model_inputs = {
             k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
         }
-        outputs = model(**model_inputs)
-        loss = outputs.loss / grad_accum
-        loss.backward()
+        with accumulation_sync_context(model, synchronize_gradients):
+            outputs = model(**model_inputs)
+            raw_loss = outputs.loss
+            (raw_loss / loss_divisor).backward()
 
-        if (step + 1) % grad_accum == 0 or (step + 1) == len(dataloader):
+        if synchronize_gradients:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad()
 
-        total_loss += loss.item() * grad_accum
+        raw_loss_value = raw_loss.item()
+        total_loss += raw_loss_value
         num_batches += 1
         if runtime.is_main_process:
             pbar.set_postfix({
-                "loss": loss.item() * grad_accum,
+                "loss": raw_loss_value,
                 "lr": scheduler.get_last_lr()[0],
             })
 

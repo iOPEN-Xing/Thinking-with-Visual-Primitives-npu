@@ -35,6 +35,7 @@ from utils.runtime import (
     move_tensors_to_device,
     validate_quantization,
 )
+from utils.training import validate_nonempty_dataset
 
 
 def parse_args():
@@ -42,9 +43,16 @@ def parse_args():
     parser.add_argument("--expert_box", type=str, default="outputs/rl_box/final")
     parser.add_argument("--expert_point", type=str, default="outputs/rl_point/final")
     parser.add_argument("--data_pool", type=str, default="data/sft")
+    parser.add_argument(
+        "--coco_image_root",
+        type=str,
+        default="data/coco/val",
+        help="Image root for counting records whose image paths are images/*.jpg",
+    )
     parser.add_argument("--output", type=str, default="data/rft/rft_data.jsonl")
     parser.add_argument("--num_rollouts", type=int, default=4)
     parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--image_size", type=int, default=336)
     parser.add_argument("--max_new_tokens", type=int, default=512)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--load_in_4bit", action="store_true")
@@ -150,9 +158,19 @@ def main():
     ds_tasks = []
     for task in ["counting", "spatial", "maze", "path"]:
         jsonl = Path(args.data_pool) / task / f"{task}_data.jsonl"
-        img_root = Path(args.data_pool) / task
+        img_root = (
+            Path(args.coco_image_root)
+            if task == "counting"
+            else Path(args.data_pool) / task
+        )
         if jsonl.exists():
-            ds_tasks.append(JSONLSFTDataset(jsonl, img_root, task_type=task))
+            task_dataset = JSONLSFTDataset(
+                jsonl,
+                img_root,
+                task_type=task,
+            )
+            validate_nonempty_dataset(task_dataset, f"RFT source dataset {jsonl}")
+            ds_tasks.append(task_dataset)
 
     if not ds_tasks:
         print("No data pool found.")
@@ -162,7 +180,7 @@ def main():
     dataset = MixedSFTDataset(ds_tasks, weights=[1.0] * len(ds_tasks), total_samples=5000)
     collator = ConversationCollator(
         tokenizer=expert_box.tokenizer,
-        image_transform=ImageTransform(448),
+        image_transform=ImageTransform(args.image_size),
         max_length=2048,
         local_files_only=local_files_only,
         require_processor=True,
@@ -174,7 +192,6 @@ def main():
     # Generate with both experts and collect results
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    writer = open(output_path, "w")
 
     # Collect all rollouts grouped by (batch_idx, expert)
     all_records = []  # list of dicts with rollout info
@@ -183,6 +200,18 @@ def main():
         batch = move_tensors_to_device(batch, device)
         metadata_list = batch.get("metadata", [{}] * args.batch_size)
         batch_size = batch["input_ids"].shape[0]
+        extra_generation_inputs = {
+            key: value
+            for key, value in batch.items()
+            if isinstance(value, torch.Tensor)
+            and key
+            not in {
+                "input_ids",
+                "attention_mask",
+                "pixel_values",
+                "labels",
+            }
+        }
 
         for expert_name, expert in [("box", expert_box), ("point", expert_point)]:
             # Generate N rollouts per sample
@@ -195,6 +224,7 @@ def main():
                     do_sample=True,
                     temperature=0.9,
                     top_p=0.95,
+                    **extra_generation_inputs,
                 )
 
                 for i, text in enumerate(texts):
@@ -207,12 +237,14 @@ def main():
                         "rollout_idx": rollout_idx,
                         "expert": expert_name,
                         "text": text,
+                        "image_path": meta.get("image_path"),
+                        "question": meta.get("question"),
                         "rewards": rewards,
                         "avg_reward": avg_reward,
                         "metadata": meta,
                     })
 
-            sample_idx += batch_size
+        sample_idx += batch_size
 
     # Group rollouts by sample_key and categorize difficulty
     from collections import defaultdict
@@ -223,7 +255,6 @@ def main():
     easy_samples = []
     normal_samples = []
     hard_samples = []
-    reward_threshold = 0.7
 
     for key, rollouts in grouped.items():
         rewards = [r["avg_reward"] for r in rollouts]
@@ -240,7 +271,11 @@ def main():
             hard_samples.append(best_rollout)
 
     # Per paper: retain Normal-Level + 5% Easy-Level
-    easy_subsample_size = max(1, int(len(easy_samples) * 0.05))
+    easy_subsample_size = (
+        max(1, int(len(easy_samples) * 0.05))
+        if easy_samples
+        else 0
+    )
     random.shuffle(easy_samples)
     retained = normal_samples + easy_samples[:easy_subsample_size]
 

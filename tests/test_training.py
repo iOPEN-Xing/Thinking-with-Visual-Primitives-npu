@@ -1,9 +1,13 @@
 import unittest
 
 from utils.training import (
+    accumulation_sync_context,
+    accumulation_window_size,
     optimizer_steps_per_epoch,
     save_pretrained_if_main,
     set_dataloader_epoch,
+    should_step_optimizer,
+    validate_nonempty_dataset,
 )
 
 
@@ -28,6 +32,23 @@ class FakeSampler:
         self.epochs.append(epoch)
 
 
+class FakeNoSyncModel:
+    def __init__(self):
+        self.no_sync_calls = 0
+
+    def no_sync(self):
+        self.no_sync_calls += 1
+        return FakeContext()
+
+
+class FakeContext:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+
 class TrainingScheduleTests(unittest.TestCase):
     def test_partial_accumulation_window_counts_as_optimizer_step(self):
         self.assertEqual(
@@ -38,6 +59,43 @@ class TrainingScheduleTests(unittest.TestCase):
     def test_invalid_gradient_accumulation_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "gradient_accumulation_steps"):
             optimizer_steps_per_epoch(10, 0)
+
+    def test_empty_dataloader_is_rejected_before_scheduler_creation(self):
+        with self.assertRaisesRegex(ValueError, "num_batches"):
+            optimizer_steps_per_epoch(0, 2)
+
+    def test_partial_final_window_uses_its_actual_batch_count(self):
+        divisors = [
+            accumulation_window_size(batch_index, num_batches=10, gradient_accumulation_steps=4)
+            for batch_index in range(10)
+        ]
+
+        self.assertEqual(divisors, [4, 4, 4, 4, 4, 4, 4, 4, 2, 2])
+
+    def test_optimizer_steps_on_full_and_partial_window_boundaries(self):
+        boundaries = [
+            should_step_optimizer(batch_index, num_batches=10, gradient_accumulation_steps=4)
+            for batch_index in range(10)
+        ]
+
+        self.assertEqual(
+            boundaries,
+            [False, False, False, True, False, False, False, True, False, True],
+        )
+
+    def test_no_sync_is_used_only_for_accumulating_ddp_microbatches(self):
+        model = FakeNoSyncModel()
+
+        with accumulation_sync_context(model, synchronize=False):
+            pass
+        with accumulation_sync_context(model, synchronize=True):
+            pass
+
+        self.assertEqual(model.no_sync_calls, 1)
+
+    def test_empty_dataset_has_actionable_error(self):
+        with self.assertRaisesRegex(ValueError, "pretraining dataset.*no samples"):
+            validate_nonempty_dataset([], "pretraining dataset")
 
 
 class DistributedTrainingTests(unittest.TestCase):

@@ -25,7 +25,17 @@ class JSONLGroundingDataset(Dataset):
     def __getitem__(self, idx):
         item = self.samples[idx]
         image_rel = item.get("image", "")
+        if not image_rel:
+            raise ValueError(
+                "Missing image for vision-language training in "
+                f"{self.jsonl_path} record {idx}."
+            )
         image_path = self.image_root / image_rel
+        if not image_path.is_file():
+            raise FileNotFoundError(
+                "Missing image for vision-language training: "
+                f"{image_path} (dataset={self.jsonl_path}, record={idx})."
+            )
 
         # Build text from boxes/points for pretraining
         boxes = item.get("boxes", [])
@@ -43,7 +53,7 @@ class JSONLGroundingDataset(Dataset):
             text_parts.append(f"<|point|>[{pt_str}]<|/point|>")
 
         return {
-            "image_path": str(image_path) if image_path.exists() else None,
+            "image_path": str(image_path),
             "text": " ".join(text_parts),
             "label": label,
             "boxes": boxes,
@@ -80,6 +90,11 @@ class COCODetectionDataset(Dataset):
         img_id = self.img_ids[idx]
         img_info = self.images[img_id]
         img_path = self.image_root / img_info["file_name"]
+        if not img_path.is_file():
+            raise FileNotFoundError(
+                "Missing image for vision-language training: "
+                f"{img_path} (COCO image_id={img_id})."
+            )
         W, H = img_info.get("width", 1), img_info.get("height", 1)
 
         anns = self.img_annotations.get(img_id, [])
@@ -102,7 +117,7 @@ class COCODetectionDataset(Dataset):
             labels.append(self.categories.get(ann["category_id"], ""))
 
         return {
-            "image_path": str(img_path) if img_path.exists() else None,
+            "image_path": str(img_path),
             "boxes": boxes,
             "labels": labels,
             "metadata": {"image_id": img_id},

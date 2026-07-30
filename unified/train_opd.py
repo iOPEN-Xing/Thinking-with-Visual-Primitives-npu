@@ -39,9 +39,13 @@ from utils.runtime import (
     wrap_model,
 )
 from utils.training import (
+    accumulation_sync_context,
+    accumulation_window_size,
     optimizer_steps_per_epoch,
     save_pretrained_if_main,
     set_dataloader_epoch,
+    should_step_optimizer,
+    validate_nonempty_dataset,
 )
 
 
@@ -109,6 +113,7 @@ def build_dataloader(cfg, tokenizer, runtime):
             image_root=ds_cfg.get("image_root"),
             task_type=ds_cfg["task_type"],
         )
+        validate_nonempty_dataset(ds, f"OPD dataset {ds_cfg['path']}")
         datasets.append(ds)
         weights.append(ds_cfg.get("weight", 1.0))
     dataset = MixedSFTDataset(datasets, weights, total_samples=cfg.get("total_samples", 5000))
@@ -239,59 +244,75 @@ def main():
             disable=not runtime.is_main_process,
         )
         for step, batch in enumerate(pbar):
+            synchronize_gradients = should_step_optimizer(
+                step,
+                len(dataloader),
+                grad_accum,
+            )
+            loss_divisor = accumulation_window_size(
+                step,
+                len(dataloader),
+                grad_accum,
+            )
             batch = move_tensors_to_device(batch, device)
             model_inputs = {
                 k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
             }
 
-            # Student forward (with gradients)
-            student_outputs = student(**model_inputs)
-            student_logits = student_outputs.logits
-            ce_loss = student_outputs.loss
+            with accumulation_sync_context(student, synchronize_gradients):
+                # Student forward (with gradients)
+                student_outputs = student(**model_inputs)
+                student_logits = student_outputs.logits
+                ce_loss = student_outputs.loss
 
-            # Determine which teacher to use based on task type
-            metadata_list = batch.get("metadata", [{}])
-            task_type = metadata_list[0].get("task_type", "") if metadata_list else ""
-            teacher_idx = TASK_TO_TEACHER.get(task_type, None)
+                # Determine which teacher to use based on task type
+                metadata_list = batch.get("metadata", [{}])
+                task_type = metadata_list[0].get("task_type", "") if metadata_list else ""
+                teacher_idx = TASK_TO_TEACHER.get(task_type, None)
 
-            teacher_inputs = {k: v for k, v in model_inputs.items() if k != "labels"}
-            if teacher_idx is not None and teacher_idx < len(teachers):
-                # Route to the expert teacher for this task
-                with torch.no_grad():
-                    teacher_outputs = teachers[teacher_idx](**teacher_inputs)
-                    teacher_logits = teacher_outputs.logits.detach()
-                kl_loss = compute_distill_loss(
-                    student_logits, teacher_logits,
-                    model_inputs["labels"], temperature
-                )
-                del teacher_outputs, teacher_logits
-            else:
-                # Unknown task: average all teachers
-                kl_losses = []
-                for teacher in teachers:
+                teacher_inputs = {k: v for k, v in model_inputs.items() if k != "labels"}
+                if teacher_idx is not None and teacher_idx < len(teachers):
+                    # Route to the expert teacher for this task
                     with torch.no_grad():
-                        teacher_outputs = teacher(**teacher_inputs)
-                        t_logits = teacher_outputs.logits.detach()
-                    kl = compute_distill_loss(
-                        student_logits, t_logits,
+                        teacher_outputs = teachers[teacher_idx](**teacher_inputs)
+                        teacher_logits = teacher_outputs.logits.detach()
+                    kl_loss = compute_distill_loss(
+                        student_logits, teacher_logits,
                         model_inputs["labels"], temperature
                     )
-                    kl_losses.append(kl)
-                    del teacher_outputs, t_logits
-                kl_loss = sum(w * kl for w, kl in zip(teacher_weights, kl_losses))
+                    del teacher_outputs, teacher_logits
+                else:
+                    # Unknown task: average all teachers
+                    kl_losses = []
+                    for teacher in teachers:
+                        with torch.no_grad():
+                            teacher_outputs = teacher(**teacher_inputs)
+                            t_logits = teacher_outputs.logits.detach()
+                        kl = compute_distill_loss(
+                            student_logits, t_logits,
+                            model_inputs["labels"], temperature
+                        )
+                        kl_losses.append(kl)
+                        del teacher_outputs, t_logits
+                    kl_loss = sum(
+                        weight * teacher_kl
+                        for weight, teacher_kl in zip(
+                            teacher_weights,
+                            kl_losses,
+                        )
+                    )
 
-            loss = ce_coeff * ce_loss + kl_loss
-            loss = loss / grad_accum
-            loss.backward()
+                raw_loss = ce_coeff * ce_loss + kl_loss
+                (raw_loss / loss_divisor).backward()
 
-            if (step + 1) % grad_accum == 0 or (step + 1) == len(dataloader):
+            if synchronize_gradients:
                 torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
                 empty_device_cache(device)
 
-            batch_loss = loss.item() * grad_accum
+            batch_loss = raw_loss.item()
             total_loss += batch_loss
             total_kl += kl_loss.item()
             total_ce += ce_loss.item()

@@ -1,8 +1,17 @@
 import hashlib
+import json
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import yaml
+
+from scripts.diagnose_npu import (
+    collect_config_assets,
+    validate_model_directory,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -109,6 +118,85 @@ class OfflineDeliveryTests(unittest.TestCase):
         self.assertNotIn("--standalone", launcher)
         self.assertNotIn("pip install", launcher)
 
+    def test_launcher_rejects_more_workers_than_visible_npus(self):
+        env = os.environ.copy()
+        env.update(
+            {
+                "ASCEND_RT_VISIBLE_DEVICES": "4,5",
+                "NPROC_PER_NODE": "4",
+                "PYTHON_BIN": "/usr/bin/true",
+            }
+        )
+
+        completed = subprocess.run(
+            [
+                "bash",
+                str(PROJECT_ROOT / "scripts" / "launch_npu.sh"),
+                "scripts/diagnose_npu.py",
+            ],
+            cwd=PROJECT_ROOT,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("only 2 NPU(s) are visible", completed.stderr)
+
+    def test_launcher_rejects_invalid_visible_device_syntax(self):
+        env = os.environ.copy()
+        env.update(
+            {
+                "ASCEND_RT_VISIBLE_DEVICES": "4, 5",
+                "NPROC_PER_NODE": "1",
+                "PYTHON_BIN": "/usr/bin/true",
+            }
+        )
+
+        completed = subprocess.run(
+            [
+                "bash",
+                str(PROJECT_ROOT / "scripts" / "launch_npu.sh"),
+                "scripts/diagnose_npu.py",
+            ],
+            cwd=PROJECT_ROOT,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("comma-separated ascending device IDs", completed.stderr)
+
+    def test_launcher_prints_resolved_execution_summary(self):
+        env = os.environ.copy()
+        env.update(
+            {
+                "ASCEND_RT_VISIBLE_DEVICES": "4",
+                "NPROC_PER_NODE": "1",
+                "PYTHON_BIN": "/usr/bin/true",
+            }
+        )
+
+        completed = subprocess.run(
+            [
+                "bash",
+                str(PROJECT_ROOT / "scripts" / "launch_npu.sh"),
+                "scripts/diagnose_npu.py",
+            ],
+            cwd=PROJECT_ROOT,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("visible_npus=4", completed.stdout)
+        self.assertIn("nproc_per_node=1", completed.stdout)
+
     def test_diagnostic_is_stdlib_first_and_supports_json_output(self):
         diagnostic = (
             PROJECT_ROOT / "scripts" / "diagnose_npu.py"
@@ -119,6 +207,70 @@ class OfflineDeliveryTests(unittest.TestCase):
         self.assertIn("torch_npu", diagnostic)
         self.assertIn("bfloat16", diagnostic)
         self.assertIn("adapter_config.json", diagnostic)
+
+    def test_diagnostic_detects_missing_sharded_model_weight(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            model_dir = Path(temp_dir)
+            (model_dir / "config.json").write_text("{}", encoding="utf-8")
+            (model_dir / "tokenizer_config.json").write_text(
+                "{}",
+                encoding="utf-8",
+            )
+            (model_dir / "preprocessor_config.json").write_text(
+                "{}",
+                encoding="utf-8",
+            )
+            (model_dir / "model-00001-of-00002.safetensors").touch()
+            (model_dir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "layer.0": "model-00001-of-00002.safetensors",
+                            "layer.1": "model-00002-of-00002.safetensors",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = {"issues": []}
+
+            result = validate_model_directory(model_dir, report)
+
+        self.assertIn(
+            "model-00002-of-00002.safetensors",
+            result["missing"],
+        )
+        self.assertTrue(
+            any(
+                issue["code"] == "incomplete_model_snapshot"
+                for issue in report["issues"]
+            )
+        )
+
+    def test_diagnostic_rejects_empty_jsonl_and_image_root(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            jsonl_path = root / "empty.jsonl"
+            image_root = root / "images"
+            config_path = root / "config.yaml"
+            jsonl_path.touch()
+            image_root.mkdir()
+            config_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "data_path": str(jsonl_path),
+                        "image_root": str(image_root),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = {"issues": []}
+
+            collect_config_assets(report, config_path)
+
+        issue_codes = {issue["code"] for issue in report["issues"]}
+        self.assertIn("empty_jsonl", issue_codes)
+        self.assertIn("empty_image_root", issue_codes)
 
 
 if __name__ == "__main__":

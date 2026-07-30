@@ -7,6 +7,7 @@ from utils.runtime import (
     configure_offline_environment,
     create_distributed_sampler,
     device_memory_allocated,
+    distributed_any,
     empty_device_cache,
     finish_runtime,
     initialize_runtime,
@@ -65,6 +66,9 @@ class FakeDistributed:
         self.init_calls = []
         self.barrier_calls = 0
         self.destroy_calls = 0
+        self.all_reduce_calls = []
+        self.force_any = False
+        self.ReduceOp = type("ReduceOp", (), {"MAX": "max"})
 
     def is_available(self):
         return True
@@ -77,6 +81,11 @@ class FakeDistributed:
 
     def barrier(self):
         self.barrier_calls += 1
+
+    def all_reduce(self, tensor, op):
+        self.all_reduce_calls.append((tensor, op))
+        if self.force_any:
+            tensor.value = 1.0
 
     def destroy_process_group(self):
         self.destroy_calls += 1
@@ -92,6 +101,7 @@ class FakeTorch:
             {"mps": FakeBackend(mps)},
         )()
         self.distributed = FakeDistributed()
+        self.float32 = "float32"
         self.manual_seed_calls = []
         self.nn = type(
             "NN",
@@ -111,6 +121,20 @@ class FakeTorch:
 
     def manual_seed(self, seed):
         self.manual_seed_calls.append(seed)
+
+    @staticmethod
+    def tensor(value, dtype=None, device=None):
+        return FakeScalarTensor(value, dtype=dtype, device=device)
+
+
+class FakeScalarTensor:
+    def __init__(self, value, dtype=None, device=None):
+        self.value = float(value)
+        self.dtype = dtype
+        self.device = device
+
+    def item(self):
+        return self.value
 
 
 class FakeTensor:
@@ -295,6 +319,34 @@ class DistributedSettingsTests(unittest.TestCase):
 
         self.assertEqual(fake_torch.distributed.barrier_calls, 1)
         self.assertEqual(fake_torch.distributed.destroy_calls, 1)
+
+    def test_distributed_any_observes_true_flag_from_another_rank(self):
+        fake_torch = FakeTorch(npu=True)
+        runtime = initialize_runtime(
+            "auto",
+            environ={"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "2"},
+            torch_module=fake_torch,
+        )
+        fake_torch.distributed.force_any = True
+
+        result = distributed_any(False, runtime, torch_module=fake_torch)
+
+        self.assertTrue(result)
+        reduced, op = fake_torch.distributed.all_reduce_calls[0]
+        self.assertEqual(reduced.dtype, "float32")
+        self.assertEqual(str(reduced.device), "npu:0")
+        self.assertEqual(op, "max")
+
+    def test_distributed_any_is_local_without_a_process_group(self):
+        fake_torch = FakeTorch()
+        runtime = initialize_runtime(
+            "cpu",
+            environ={},
+            torch_module=fake_torch,
+        )
+
+        self.assertTrue(distributed_any(True, runtime, torch_module=fake_torch))
+        self.assertEqual(fake_torch.distributed.all_reduce_calls, [])
 
 
 class DeviceOperationTests(unittest.TestCase):

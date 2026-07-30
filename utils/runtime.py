@@ -266,6 +266,23 @@ def synchronize_device(device, torch_module=None) -> None:
         synchronize()
 
 
+def distributed_any(value: bool, runtime: RuntimeContext, torch_module=None) -> bool:
+    """Return whether any rank reported a true flag."""
+    if not runtime.distributed:
+        return bool(value)
+    torch_module = _get_torch(torch_module)
+    flag = torch_module.tensor(
+        1.0 if value else 0.0,
+        dtype=torch_module.float32,
+        device=runtime.device,
+    )
+    torch_module.distributed.all_reduce(
+        flag,
+        op=torch_module.distributed.ReduceOp.MAX,
+    )
+    return bool(flag.item())
+
+
 def device_memory_allocated(device, torch_module=None) -> int:
     """Return bytes currently allocated by the selected accelerator."""
     torch_module = _get_torch(torch_module)

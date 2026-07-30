@@ -54,6 +54,13 @@ PATH_KEYS = {
     "image_root",
     "annotation_path",
 }
+MODEL_PATH_KEYS = {
+    "model_name_or_path",
+    "student_model",
+    "teacher_models",
+    "base_model",
+}
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
 def parse_args():
@@ -334,6 +341,30 @@ def validate_model_directory(path, report, label="model"):
         weight_files += list(path.glob("pytorch_model*.bin"))
         if not weight_files:
             result["missing"].append("model weights")
+        for index_name in (
+            "model.safetensors.index.json",
+            "pytorch_model.bin.index.json",
+        ):
+            index_path = path / index_name
+            if not index_path.is_file():
+                continue
+            try:
+                index_data = json.loads(index_path.read_text(encoding="utf-8"))
+                shard_names = sorted(
+                    set(index_data.get("weight_map", {}).values())
+                )
+                if not shard_names:
+                    result["missing"].append(
+                        f"weight shards listed by {index_name}"
+                    )
+                for shard_name in shard_names:
+                    if not (path / shard_name).is_file():
+                        result["missing"].append(shard_name)
+            except Exception as exc:
+                result["weight_index_error"] = (
+                    f"{index_name}: {exc.__class__.__name__}: {exc}"
+                )
+                result["missing"].append(f"readable {index_name}")
         if not any(
             (path / name).is_file()
             for name in ("preprocessor_config.json", "processor_config.json")
@@ -387,6 +418,65 @@ def walk_config_paths(value, prefix=""):
             yield from walk_config_paths(child, f"{prefix}[{index}]")
 
 
+def inspect_jsonl(path, report, max_records=100):
+    """Parse a bounded JSONL sample so empty/corrupt data fails before training."""
+    result = {
+        "sample_limit": max_records,
+        "records_checked": 0,
+        "nonempty_lines_seen": 0,
+        "malformed_lines": [],
+    }
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            result["nonempty_lines_seen"] += 1
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError(
+                        f"expected a JSON object, got {type(record).__name__}"
+                    )
+                result["records_checked"] += 1
+            except Exception as exc:
+                result["malformed_lines"].append(
+                    {
+                        "line": line_number,
+                        "error": f"{exc.__class__.__name__}: {exc}",
+                    }
+                )
+            if result["nonempty_lines_seen"] >= max_records:
+                break
+
+    if result["nonempty_lines_seen"] == 0:
+        add_issue(
+            report,
+            "error",
+            "empty_jsonl",
+            f"JSONL file contains no records: {path}",
+        )
+    if result["malformed_lines"]:
+        first = result["malformed_lines"][0]
+        add_issue(
+            report,
+            "error",
+            "malformed_jsonl",
+            f"JSONL parse failed at {path}:{first['line']}: {first['error']}",
+        )
+    return result
+
+
+def find_sample_image(path):
+    """Return one image below a configured root without building a full file list."""
+    for current_root, directory_names, file_names in os.walk(path):
+        directory_names.sort()
+        for file_name in sorted(file_names):
+            candidate = Path(current_root) / file_name
+            if candidate.suffix.lower() in IMAGE_SUFFIXES:
+                return candidate
+    return None
+
+
 def collect_config_assets(report, config_path):
     report["config_assets"] = None
     if not config_path:
@@ -423,6 +513,29 @@ def collect_config_assets(report, config_path):
                     "error",
                     "missing_config_asset",
                     f"{key} does not exist: {resolved}",
+                )
+                continue
+
+            leaf_key = key.rsplit(".", 1)[-1].split("[", 1)[0]
+            if resolved.is_file() and resolved.suffix.lower() == ".jsonl":
+                entry["jsonl"] = inspect_jsonl(resolved, report)
+            if leaf_key == "image_root" and resolved.is_dir():
+                sample_image = find_sample_image(resolved)
+                entry["sample_image"] = (
+                    str(sample_image) if sample_image is not None else None
+                )
+                if sample_image is None:
+                    add_issue(
+                        report,
+                        "error",
+                        "empty_image_root",
+                        f"{key} contains no supported image files: {resolved}",
+                    )
+            if leaf_key in MODEL_PATH_KEYS and resolved.is_dir():
+                entry["model"] = validate_model_directory(
+                    resolved,
+                    report,
+                    label=key,
                 )
     except Exception as exc:
         result["error"] = f"{exc.__class__.__name__}: {exc}"

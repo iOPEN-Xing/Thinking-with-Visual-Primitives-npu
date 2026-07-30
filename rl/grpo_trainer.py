@@ -19,6 +19,7 @@ from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 from tqdm import tqdm
 from utils.runtime import unwrap_model
+from utils.training import accumulation_sync_context
 
 
 class GRPOTrainer:
@@ -39,6 +40,10 @@ class GRPOTrainer:
         device=None,
         is_main_process: bool = True,
     ):
+        if group_size < 2:
+            raise ValueError("group_size must be at least 2 for relative advantages")
+        if not reward_fns:
+            raise ValueError("reward_fns must not be empty")
         self.model = model
         self.ref_model = ref_model
         self.tokenizer = tokenizer
@@ -168,11 +173,29 @@ class GRPOTrainer:
         Returns dict with loss and reward stats.
         """
         batch_size = input_ids.shape[0]
+        if batch_size != 1:
+            raise ValueError(
+                "visual GRPO currently requires batch_size=1 because Qwen2-VL "
+                "pixel patches cannot be sliced by the token batch dimension. "
+                "Increase group_size for more rollouts instead."
+            )
+        if len(metadata_list) != batch_size:
+            raise ValueError(
+                f"metadata batch has {len(metadata_list)} entries for "
+                f"{batch_size} prompt(s)"
+            )
+        if max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be at least 1")
 
         # 1. Generate rollouts
         rollouts = self._generate_rollouts(
             pixel_values, input_ids, attention_mask, max_new_tokens, **kwargs
         )
+        expected_rollouts = batch_size * self.group_size
+        if len(rollouts) != expected_rollouts:
+            raise RuntimeError(
+                f"Expected {expected_rollouts} rollouts, got {len(rollouts)}"
+            )
 
         # 2. Compute rewards
         # Repeat metadata for each group member
@@ -184,7 +207,11 @@ class GRPOTrainer:
         # 3. Compute group-relative advantages
         rewards_grouped = rewards.view(batch_size, self.group_size)
         mean_rewards = rewards_grouped.mean(dim=1, keepdim=True)
-        std_rewards = rewards_grouped.std(dim=1, keepdim=True).clamp(min=1e-8)
+        std_rewards = rewards_grouped.std(
+            dim=1,
+            keepdim=True,
+            unbiased=False,
+        ).clamp(min=1e-8)
         advantages = (rewards_grouped - mean_rewards) / std_rewards
         advantages = advantages.view(-1)
 
@@ -209,48 +236,64 @@ class GRPOTrainer:
 
         prompt_len = input_ids.shape[1]
 
-        # 5. Compute log probs for current and reference policy
-        # Qwen2-VL: pixel_values/image_grid_thw are not batched per-sample,
-        # so compute log probs per rollout (batch_size=1) for compatibility.
-        seq_log_probs_list = []
-        ref_seq_log_probs_list = []
-        old_seq_log_probs_list = []
-        for i in range(full_ids.shape[0]):
-            lp = self._compute_log_probs(
-                self.model, pixel_values, full_ids[i:i+1], full_mask[i:i+1],
-                prompt_len=prompt_len, **kwargs
-            )
-            seq_log_probs_list.append(lp)
-            with torch.no_grad():
-                ref_lp = self._compute_log_probs(
-                    self.ref_model, pixel_values, full_ids[i:i+1], full_mask[i:i+1],
-                    prompt_len=prompt_len, **kwargs
-                )
-                ref_seq_log_probs_list.append(ref_lp)
-                old_seq_log_probs_list.append(lp.detach())
-
-        seq_log_probs = torch.cat(seq_log_probs_list)
-        ref_seq_log_probs = torch.cat(ref_seq_log_probs_list)
-        old_seq_log_probs = torch.cat(old_seq_log_probs_list)
-
-        # 6. Compute KL penalty
-        kl_div = seq_log_probs - ref_seq_log_probs  # approx KL
-
-        # 7. Policy loss with clipped surrogate objective (PPO-style, per GRPO)
-        log_ratio = seq_log_probs - old_seq_log_probs
-        ratio = torch.exp(log_ratio)
-        clipped_ratio = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps)
-        surr1 = ratio * advantages
-        surr2 = clipped_ratio * advantages
-        loss = -torch.min(surr1, surr2).mean() + self.kl_coeff * kl_div.mean()
-
+        # 5. Compute and backpropagate each rollout separately. Keeping several
+        # unfinished DDP forwards alive until one final backward can mark the
+        # same parameter ready more than once, especially with checkpointing.
+        # no_sync accumulates the first G-1 local gradients; the last rollout
+        # performs the one required HCCL all-reduce.
+        rollout_count = full_ids.shape[0]
+        accumulated_loss = torch.zeros((), device=self.device)
         self.optimizer.zero_grad()
-        loss.backward()
+        for index in range(rollout_count):
+            synchronize_gradients = index + 1 == rollout_count
+            with accumulation_sync_context(
+                self.model,
+                synchronize_gradients,
+            ):
+                seq_log_prob = self._compute_log_probs(
+                    self.model,
+                    pixel_values,
+                    full_ids[index:index + 1],
+                    full_mask[index:index + 1],
+                    prompt_len=prompt_len,
+                    **kwargs,
+                )
+                with torch.no_grad():
+                    ref_seq_log_prob = self._compute_log_probs(
+                        self.ref_model,
+                        pixel_values,
+                        full_ids[index:index + 1],
+                        full_mask[index:index + 1],
+                        prompt_len=prompt_len,
+                        **kwargs,
+                    )
+
+                old_seq_log_prob = seq_log_prob.detach()
+                kl_div = seq_log_prob - ref_seq_log_prob
+                ratio = torch.exp(seq_log_prob - old_seq_log_prob)
+                clipped_ratio = torch.clamp(
+                    ratio,
+                    1.0 - self.clip_eps,
+                    1.0 + self.clip_eps,
+                )
+                advantage = advantages[index:index + 1]
+                surrogate = torch.min(
+                    ratio * advantage,
+                    clipped_ratio * advantage,
+                )
+                per_rollout_loss = (
+                    -surrogate.mean() + self.kl_coeff * kl_div.mean()
+                ) / rollout_count
+                per_rollout_loss.backward()
+                accumulated_loss = (
+                    accumulated_loss + per_rollout_loss.detach()
+                )
+
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()
 
         return {
-            "loss": loss.item(),
+            "loss": accumulated_loss.item(),
             "mean_reward": rewards.mean().item(),
             "max_reward": rewards.max().item(),
             "min_reward": rewards.min().item(),

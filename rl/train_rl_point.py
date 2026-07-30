@@ -34,7 +34,11 @@ from utils.runtime import (
     validate_quantization,
     wrap_model,
 )
-from utils.training import save_pretrained_if_main, set_dataloader_epoch
+from utils.training import (
+    save_pretrained_if_main,
+    set_dataloader_epoch,
+    validate_nonempty_dataset,
+)
 
 
 def parse_args():
@@ -75,6 +79,7 @@ def build_dataloader(cfg, tokenizer, runtime):
             image_root=ds_cfg.get("image_root"),
             task_type=ds_cfg["task_type"],
         )
+        validate_nonempty_dataset(ds, f"RL point dataset {ds_cfg['path']}")
         datasets.append(ds)
         weights.append(ds_cfg.get("weight", 1.0))
 
