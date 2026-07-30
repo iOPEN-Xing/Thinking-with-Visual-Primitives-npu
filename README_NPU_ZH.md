@@ -228,8 +228,14 @@ cp \
 - 尝试加载常见路径下的 CANN `set_env.sh`；
 - 设置 Hugging Face 严格离线环境变量；
 - 设置项目 `PYTHONPATH`；
+- 校验 `NPROC_PER_NODE`、`MASTER_PORT` 和可见卡列表；
+- 打印最终 Python、入口、可见卡、进程数和端口；
 - 单卡时直接运行 Python；
 - 多卡时使用 `torch.distributed.run` 和 HCCL。
+
+`ASCEND_RT_VISIBLE_DEVICES` 必须是无空格、无重复且升序的英文逗号列表，
+例如 `4,5,6,7`。`NPROC_PER_NODE` 不能大于可见卡数量；否则启动脚本会在
+创建 torchrun 子进程前直接报错，避免等待 HCCL 超时。
 
 先查看实时卡占用：
 
@@ -257,7 +263,9 @@ bash scripts/launch_npu.sh \
 - NPU 数量、设备名称和 HCCL 可用性；
 - NPU bfloat16 矩阵乘法与有限值检查；
 - 模型 snapshot 是否缺 tokenizer、processor 或权重；
+- 分片权重索引引用的每个 shard 是否真的存在；
 - YAML 中引用的本地模型、JSONL、图片目录是否存在；
+- JSONL 前 100 条非空记录能否解析、图片根目录内是否至少有一张图片；
 - 可直接回传的 `npu_diagnostic.json`。
 
 只有输出最后出现 `DIAGNOSTIC_RESULT=PASS` 才进入下一步。如果是 `FAIL`，
@@ -406,12 +414,20 @@ bash scripts/launch_npu.sh \
   --expert_box outputs/rl_box/final \
   --expert_point outputs/rl_point/final \
   --data_pool data/sft \
+  --coco_image_root data/coco/val \
   --output data/rft/rft_data.jsonl \
   --num_rollouts 4 \
   --batch_size 1 \
+  --image_size 336 \
   --max_new_tokens 256 \
   --device auto
 ```
+
+当前 RFT 数据格式会同时保存原始 `question` 和 `image_path`，RFT 训练会继续
+使用同一张图和同一问题，只把筛选后的专家 rollout 作为 assistant 答案。
+旧版本生成的 `rft_data.jsonl` 如果缺少这两个字段，训练会明确要求重新生成，
+不会再静默退化成灰色占位图。Counting 图像来自 `data/coco/val`，因此不要
+省略上面的 `--coco_image_root`。
 
 ### 阶段 5：统一 RFT
 
@@ -572,6 +588,20 @@ bash scripts/launch_npu.sh \
 ```
 
 并检查诊断中的 `incomplete_model_snapshot`。
+
+### `Missing image for vision-language training`
+
+项目现在会拒绝用灰色占位图替换缺失训练图片。错误会同时打印 JSONL、
+record 编号和解析后的图片路径。先核对 JSONL 的 `image` 字段；例如字段是
+`images/000000000139.jpg` 时，Counting/COCO 的 `image_root` 应是
+`data/coco/val`。修正路径或补齐图片后重新运行诊断。
+
+### RFT 提示缺少 `question/image_path`
+
+这是旧格式 RFT 数据。使用当前版本重新执行“阶段 4：生成 RFT 数据”，不要
+直接复用旧 `data/rft/rft_data.jsonl`。新生成器还会把
+`image_grid_thw` 等视觉张量传给 Qwen2-VL，并按 `--image_size` 控制视觉
+token 数量。
 
 ### 报“不支持的 NPU 算子”或异步报错位置不准确
 
