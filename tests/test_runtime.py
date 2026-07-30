@@ -8,6 +8,7 @@ from utils.runtime import (
     initialize_runtime,
     distributed_settings,
     move_tensors_to_device,
+    offline_enabled,
     select_device_type,
     synchronize_device,
     unwrap_model,
@@ -243,6 +244,13 @@ class DeviceOperationTests(unittest.TestCase):
 
 
 class OfflineEnvironmentTests(unittest.TestCase):
+    def test_offline_flag_is_inferred_from_environment(self):
+        self.assertTrue(offline_enabled(None, {"HF_HUB_OFFLINE": "1"}))
+        self.assertFalse(offline_enabled(None, {}))
+
+    def test_explicit_offline_choice_wins_over_environment(self):
+        self.assertFalse(offline_enabled(False, {"HF_HUB_OFFLINE": "1"}))
+
     def test_offline_environment_disables_hub_network_access(self):
         keys = [
             "HF_HUB_OFFLINE",

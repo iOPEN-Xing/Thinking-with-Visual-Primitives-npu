@@ -12,19 +12,19 @@ Architecture flow:
 """
 
 from pathlib import Path
-from typing import Optional, Dict, List, Tuple, Union
+from typing import Optional, Dict, List, Union
 import torch
 import torch.nn as nn
 from transformers import (
     AutoTokenizer,
     AutoModelForVision2Seq,
-    AutoConfig,
     BitsAndBytesConfig,
 )
 
 from .special_tokens import add_special_tokens, SPECIAL_TOKENS
 from .spatial_compression import SpatialCompression
 from .vision_projector import MLPProjector
+from utils.runtime import offline_enabled, validate_quantization
 
 
 def _maybe_bnb_config(torch_dtype, load_in_4bit: bool = False, load_in_8bit: bool = False):
@@ -53,18 +53,27 @@ class VisualPrimitiveVLM(nn.Module):
         compression_kernel: int = 3,
         freeze_vision_tower: bool = True,
         freeze_llm: bool = False,
-        device_map: Optional[str] = "auto",
+        device_map: Optional[Union[str, Dict]] = None,
         torch_dtype: Optional[torch.dtype] = None,
         load_in_4bit: bool = False,
         load_in_8bit: bool = False,
+        local_files_only: Optional[bool] = None,
+        attn_implementation: Optional[str] = None,
+        gradient_checkpointing: bool = True,
     ):
         super().__init__()
         self.model_name_or_path = model_name_or_path
         self.use_spatial_compression = use_spatial_compression
+        self.local_files_only = offline_enabled(local_files_only)
+
+        if isinstance(device_map, str) and device_map != "auto":
+            validate_quantization(device_map, load_in_4bit, load_in_8bit)
 
         # Load tokenizer and add special tokens
         self.tokenizer = AutoTokenizer.from_pretrained(
-            model_name_or_path, trust_remote_code=True
+            model_name_or_path,
+            trust_remote_code=True,
+            local_files_only=self.local_files_only,
         )
         self.tokenizer = add_special_tokens(self.tokenizer)
 
@@ -72,10 +81,14 @@ class VisualPrimitiveVLM(nn.Module):
         torch_dtype = torch_dtype or torch.bfloat16
         bnb_config = _maybe_bnb_config(torch_dtype, load_in_4bit, load_in_8bit)
 
-        load_kwargs = dict(
-            device_map=device_map,
-            trust_remote_code=True,
-        )
+        load_kwargs = {
+            "trust_remote_code": True,
+            "local_files_only": self.local_files_only,
+        }
+        if device_map is not None:
+            load_kwargs["device_map"] = device_map
+        if attn_implementation:
+            load_kwargs["attn_implementation"] = attn_implementation
         if bnb_config is not None:
             load_kwargs["quantization_config"] = bnb_config
         else:
@@ -85,7 +98,10 @@ class VisualPrimitiveVLM(nn.Module):
         adapter_config_path = Path(model_name_or_path) / "adapter_config.json"
         if adapter_config_path.exists():
             from peft import PeftConfig, PeftModel
-            peft_config = PeftConfig.from_pretrained(model_name_or_path)
+            peft_config = PeftConfig.from_pretrained(
+                model_name_or_path,
+                local_files_only=self.local_files_only,
+            )
             base_model_path = peft_config.base_model_name_or_path
             # Load base model, resize embeddings, then load adapter
             self.vlm = AutoModelForVision2Seq.from_pretrained(base_model_path, **load_kwargs)
@@ -94,7 +110,12 @@ class VisualPrimitiveVLM(nn.Module):
             # so downstream SFT can continue updating them instead of adding a
             # second LoRA that starts from zero and overwrites the pretrained
             # knowledge.
-            self.vlm = PeftModel.from_pretrained(self.vlm, model_name_or_path, is_trainable=True)
+            self.vlm = PeftModel.from_pretrained(
+                self.vlm,
+                model_name_or_path,
+                is_trainable=True,
+                local_files_only=self.local_files_only,
+            )
             self.base_model_path = base_model_path
             self.tokenizer.base_model_path = base_model_path
         else:
@@ -104,6 +125,7 @@ class VisualPrimitiveVLM(nn.Module):
             self.vlm.resize_token_embeddings(len(self.tokenizer))
             self.base_model_path = model_name_or_path
             self.tokenizer.base_model_path = model_name_or_path
+        self.tokenizer.tvp_local_files_only = self.local_files_only
 
         # Optionally freeze components
         if freeze_vision_tower:
@@ -124,9 +146,9 @@ class VisualPrimitiveVLM(nn.Module):
             )
 
         # Enable gradient checkpointing for memory saving
-        if hasattr(self.vlm, "gradient_checkpointing_enable"):
+        if gradient_checkpointing and hasattr(self.vlm, "gradient_checkpointing_enable"):
             self.vlm.gradient_checkpointing_enable()
-        if hasattr(self.vlm, "enable_input_require_grads"):
+        if gradient_checkpointing and hasattr(self.vlm, "enable_input_require_grads"):
             self.vlm.enable_input_require_grads()
 
         # Monkey-patch Qwen2.5-VL patch_embed to use reshape instead of view

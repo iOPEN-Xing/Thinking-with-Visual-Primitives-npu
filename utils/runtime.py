@@ -113,6 +113,21 @@ def configure_offline_environment(enabled: bool = True) -> None:
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 
+def offline_enabled(
+    explicit: Optional[bool] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Resolve local-only mode from an explicit setting or standard env flags."""
+    if explicit is not None:
+        return bool(explicit)
+    env = os.environ if environ is None else environ
+    truthy = {"1", "true", "yes", "on"}
+    return any(
+        str(env.get(name, "")).strip().lower() in truthy
+        for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+    )
+
+
 def validate_quantization(
     device,
     load_in_4bit: bool = False,

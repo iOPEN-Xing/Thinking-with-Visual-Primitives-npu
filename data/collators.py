@@ -6,6 +6,7 @@ from typing import List, Dict, Optional
 from PIL import Image
 import torch
 from transformers import AutoProcessor
+from utils.runtime import offline_enabled
 
 
 class ConversationCollator:
@@ -14,24 +15,51 @@ class ConversationCollator:
     Supports Qwen2.5-VL style image + text conversations.
     """
 
-    def __init__(self, tokenizer, image_transform=None, max_length: int = 2048):
+    def __init__(
+        self,
+        tokenizer,
+        image_transform=None,
+        max_length: int = 2048,
+        local_files_only: Optional[bool] = None,
+        require_processor: bool = False,
+    ):
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.image_transform = image_transform
+        tokenizer_offline = getattr(tokenizer, "tvp_local_files_only", None)
+        if local_files_only is None:
+            local_files_only = tokenizer_offline
+        self.local_files_only = offline_enabled(local_files_only)
 
         # Try to load processor for the model
         self.processor = None
         processor_candidates = []
+        processor_errors = []
         if hasattr(tokenizer, "base_model_path"):
             processor_candidates.append(tokenizer.base_model_path)
         if getattr(tokenizer, "name_or_path", None):
             processor_candidates.append(tokenizer.name_or_path)
-        for model_name in processor_candidates:
+        for model_name in dict.fromkeys(processor_candidates):
             try:
-                self.processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+                self.processor = AutoProcessor.from_pretrained(
+                    model_name,
+                    trust_remote_code=True,
+                    local_files_only=self.local_files_only,
+                )
                 break
-            except Exception:
+            except Exception as exc:
+                processor_errors.append(
+                    f"{model_name}: {exc.__class__.__name__}: {exc}"
+                )
                 continue
+        if require_processor and self.processor is None:
+            attempted = "\n  - ".join(processor_errors) or "no processor path candidates"
+            raise RuntimeError(
+                "Unable to load the vision processor. In offline mode, copy the "
+                "complete base-model snapshot (including preprocessor_config.json) "
+                "to the server. Attempts:\n  - "
+                f"{attempted}"
+            )
 
     def _build_conversation(self, sample: dict) -> List[dict]:
         """Build OpenAI-style conversation from sample."""
