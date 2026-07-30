@@ -265,6 +265,16 @@ def synchronize_device(device, torch_module=None) -> None:
         synchronize()
 
 
+def device_memory_allocated(device, torch_module=None) -> int:
+    """Return bytes currently allocated by the selected accelerator."""
+    torch_module = _get_torch(torch_module)
+    accelerator = _accelerator_module(device, torch_module)
+    memory_allocated = getattr(accelerator, "memory_allocated", None)
+    if memory_allocated is None:
+        return 0
+    return int(memory_allocated(device))
+
+
 def move_tensors_to_device(
     batch: Mapping[str, Any],
     device,

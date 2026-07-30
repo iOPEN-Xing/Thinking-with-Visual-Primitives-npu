@@ -5,6 +5,7 @@ from unittest.mock import patch
 from utils.runtime import (
     configure_offline_environment,
     create_distributed_sampler,
+    device_memory_allocated,
     empty_device_cache,
     finish_runtime,
     initialize_runtime,
@@ -37,6 +38,7 @@ class FakeBackend:
         self.empty_cache_calls = 0
         self.synchronize_calls = 0
         self.seed_calls = []
+        self.allocated_bytes = 123456
 
     def is_available(self):
         return self.available
@@ -52,6 +54,9 @@ class FakeBackend:
 
     def manual_seed_all(self, seed):
         self.seed_calls.append(seed)
+
+    def memory_allocated(self, device=None):
+        return self.allocated_bytes
 
 
 class FakeDistributed:
@@ -303,6 +308,16 @@ class DeviceOperationTests(unittest.TestCase):
 
         self.assertEqual(fake_torch.npu.empty_cache_calls, 0)
         self.assertEqual(fake_torch.cuda.empty_cache_calls, 0)
+
+    def test_memory_query_is_dispatched_to_npu(self):
+        fake_torch = FakeTorch(npu=True)
+
+        allocated = device_memory_allocated(
+            FakeDevice("npu:0"),
+            torch_module=fake_torch,
+        )
+
+        self.assertEqual(allocated, 123456)
 
     def test_only_tensor_like_batch_values_move_to_device(self):
         tensor = FakeTensor("input")
