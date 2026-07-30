@@ -188,6 +188,7 @@ def main():
         device_map=str(device) if args.load_in_4bit else None,
         load_in_4bit=args.load_in_4bit,
         local_files_only=local_files_only,
+        attn_implementation="eager" if device.type == "npu" else None,
         gradient_checkpointing=False,
     )
     if not args.load_in_4bit:

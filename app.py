@@ -133,6 +133,7 @@ def load_model(
         device_map=str(device) if load_in_4bit else None,
         load_in_4bit=load_in_4bit,
         local_files_only=local_files_only,
+        attn_implementation="eager" if device.type == "npu" else None,
         gradient_checkpointing=False,
     )
     if not load_in_4bit:

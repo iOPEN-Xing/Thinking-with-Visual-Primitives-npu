@@ -40,4 +40,4 @@ max_length: 1024
 image_size: 336
 num_workers: 0
 save_every: 1
-device: "cuda"
+device: "auto"

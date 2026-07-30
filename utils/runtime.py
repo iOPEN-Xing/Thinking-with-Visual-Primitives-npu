@@ -158,9 +158,10 @@ def _get_torch(torch_module=None):
 
 
 def _try_enable_npu(torch_module) -> None:
-    if hasattr(torch_module, "npu"):
-        return
     try:
+        # torch-npu performs backend/operator registration as an import side
+        # effect. A pre-existing ``torch.npu`` namespace does not prove that
+        # registration has completed.
         importlib.import_module("torch_npu")
     except ImportError:
         return

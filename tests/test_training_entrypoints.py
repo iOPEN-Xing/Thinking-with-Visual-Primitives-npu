@@ -17,6 +17,16 @@ ADVANCED_TRAINING_ENTRYPOINTS = [
 
 
 class CoreTrainingEntrypointContractTests(unittest.TestCase):
+    def test_pretrain_has_one_batch_server_smoke_mode(self):
+        source = (
+            PROJECT_ROOT / "pretraining" / "train_pretrain.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn('"--smoke_test"', source)
+        self.assertIn("max_batches", source)
+        self.assertIn("Smoke test produced non-finite loss", source)
+        self.assertIn("Smoke test produced non-finite gradients", source)
+
     def test_core_trainers_use_shared_distributed_runtime(self):
         for relative_path in CORE_TRAINING_ENTRYPOINTS:
             source = (PROJECT_ROOT / relative_path).read_text(encoding="utf-8")
@@ -69,6 +79,12 @@ class AdvancedTrainingEntrypointContractTests(unittest.TestCase):
         source = (PROJECT_ROOT / "rl/grpo_trainer.py").read_text(encoding="utf-8")
 
         self.assertIn("unwrap_model(self.model).generate(", source)
+
+    def test_grpo_default_device_is_derived_from_policy(self):
+        source = (PROJECT_ROOT / "rl/grpo_trainer.py").read_text(encoding="utf-8")
+
+        self.assertNotIn('device: str = "cuda"', source)
+        self.assertIn("next(unwrap_model(model).parameters()).device", source)
 
     def test_visual_primitive_save_unwraps_inner_vlm(self):
         source = (PROJECT_ROOT / "model/vl_model.py").read_text(encoding="utf-8")

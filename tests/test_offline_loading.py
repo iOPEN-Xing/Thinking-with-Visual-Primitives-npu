@@ -63,6 +63,14 @@ class ModelOfflineLoadingContractTests(unittest.TestCase):
             [keyword.arg for keyword in tokenizer_calls[0].keywords],
         )
 
+    def test_adapter_base_model_can_be_overridden_for_offline_server(self):
+        source = (
+            PROJECT_ROOT / "model" / "vl_model.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("TVP_BASE_MODEL_PATH", source)
+        self.assertIn("base_model_path_override", source)
+
 
 class ProcessorOfflineLoadingContractTests(unittest.TestCase):
     def test_collator_exposes_local_only_and_required_processor_flags(self):

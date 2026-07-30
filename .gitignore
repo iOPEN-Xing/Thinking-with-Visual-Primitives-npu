@@ -43,6 +43,9 @@ checkpoints/
 outputs/
 results/
 logs/
+models/
+wheelhouse/
+npu_diagnostic.json
 *.pt
 *.pth
 *.ckpt

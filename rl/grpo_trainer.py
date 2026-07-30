@@ -36,7 +36,7 @@ class GRPOTrainer:
         kl_coeff: float = 0.04,
         clip_eps: float = 0.2,
         lr: float = 1e-6,
-        device: str = "cuda",
+        device=None,
         is_main_process: bool = True,
     ):
         self.model = model
@@ -46,6 +46,8 @@ class GRPOTrainer:
         self.group_size = group_size
         self.kl_coeff = kl_coeff
         self.clip_eps = clip_eps
+        if device is None:
+            device = next(unwrap_model(model).parameters()).device
         self.device = device
         self.is_main_process = is_main_process
 

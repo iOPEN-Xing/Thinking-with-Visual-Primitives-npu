@@ -28,6 +28,7 @@ def load_inference_model(
         load_in_4bit=load_in_4bit,
         local_files_only=local_files_only,
         freeze_vision_tower=freeze_vision_tower,
+        attn_implementation="eager" if device.type == "npu" else None,
         gradient_checkpointing=False,
     )
     if not load_in_4bit:

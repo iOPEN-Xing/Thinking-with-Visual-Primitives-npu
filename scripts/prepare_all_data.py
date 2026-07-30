@@ -426,7 +426,7 @@ def main():
 
     # 1. COCO
     coco_img_dir, coco_ann_path, annotations = download_coco(
-        output_dir / "coco" / args.coco_split,
+        output_dir,
         split=args.coco_split,
         max_images=args.coco_subset,
     )
@@ -439,7 +439,7 @@ def main():
     # 创建符号链接或复制 images
     pretrain_img_dir = output_dir / "pretrain" / "images"
     pretrain_img_dir.mkdir(parents=True, exist_ok=True)
-    # 这里直接写入相对路径，训练时 image_root 指向 coco/val/images
+    # JSONL 中图片路径带 images/ 前缀，训练时 image_root 指向 coco/val。
 
     # 3. Counting
     generate_counting_data(

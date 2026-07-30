@@ -35,6 +35,18 @@ class InferenceEntrypointContractTests(unittest.TestCase):
             source = (PROJECT_ROOT / relative_path).read_text(encoding="utf-8")
             with self.subTest(path=relative_path):
                 self.assertIn("local_files_only=", source)
+                self.assertIn("attn_implementation=", source)
+
+    def test_shared_inference_forces_eager_attention_on_npu(self):
+        source = (
+            PROJECT_ROOT / "utils" / "inference.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn('device.type == "npu"', source)
+        self.assertIn(
+            '"eager" if device.type == "npu" else None',
+            source,
+        )
 
     def test_processors_are_local_only_capable(self):
         processor_entrypoints = [

@@ -39,4 +39,4 @@ image_size: 224
 num_workers: 0
 
 save_every: 1
-device: "cuda"
+device: "auto"

@@ -1,0 +1,46 @@
+# Ascend 910B4: 8-card HCCL pretraining, per-card batch size is 1.
+model_name_or_path: "models/Qwen2-VL-2B-Instruct"
+use_spatial_compression: false
+freeze_vision_tower: true
+freeze_llm: false
+use_lora: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+  - "q_proj"
+  - "k_proj"
+  - "v_proj"
+  - "o_proj"
+  - "gate_proj"
+  - "up_proj"
+  - "down_proj"
+lora_dropout: 0.05
+torch_dtype: "bfloat16"
+load_in_4bit: false
+load_in_8bit: false
+
+dataset_type: "jsonl"
+data_path: "data/pretrain/grounding.jsonl"
+image_root: "data/coco/val"
+
+batch_size: 1
+gradient_accumulation_steps: 2
+epochs: 3
+learning_rate: 1.0e-4
+weight_decay: 0.01
+warmup_ratio: 0.03
+max_grad_norm: 1.0
+max_length: 1024
+image_size: 336
+num_workers: 2
+save_every: 1
+log_every: 20
+
+device: "auto"
+offline: true
+local_files_only: true
+attn_implementation: "eager"
+gradient_checkpointing: true
+find_unused_parameters: false
+pin_memory: false
+seed: 42

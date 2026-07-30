@@ -137,6 +137,11 @@ def parse_args():
     parser.add_argument("--use_wandb", action="store_true", help="Enable wandb logging")
     parser.add_argument("--wandb_project", type=str, default="visual-primitives")
     parser.add_argument("--wandb_run_name", type=str, default="pretrain")
+    parser.add_argument(
+        "--smoke_test",
+        action="store_true",
+        help="Run one training batch and save a checkpoint for server validation.",
+    )
     return parser.parse_args()
 
 
@@ -230,6 +235,7 @@ def train_one_epoch(
     log_every=50,
     wandb_run=None,
     max_grad_norm=1.0,
+    max_batches=None,
 ):
     model.train()
     total_loss = 0.0
@@ -243,6 +249,9 @@ def train_one_epoch(
         disable=not runtime.is_main_process,
     )
     for step, batch in enumerate(pbar):
+        is_last_batch = (step + 1) == len(dataloader) or (
+            max_batches is not None and (step + 1) >= max_batches
+        )
         # Move all tensor items to device and pass to model
         batch = move_tensors_to_device(batch, runtime.device)
         model_inputs = {
@@ -269,8 +278,15 @@ def train_one_epoch(
                     f"Training diverged: {nan_streak} consecutive NaN losses. Stopping."
                 )
             # Skip backward/step for this batch
-            if (step + 1) % grad_accum == 0 or (step + 1) == len(dataloader):
+            if (step + 1) % grad_accum == 0 or is_last_batch:
                 optimizer.zero_grad()
+            if max_batches is not None:
+                raise RuntimeError(
+                    "Smoke test produced non-finite loss; inspect train.log "
+                    "and the NaN diagnostic above."
+                )
+            if is_last_batch:
+                break
             continue
         else:
             nan_streak = 0
@@ -280,7 +296,7 @@ def train_one_epoch(
         # Compute backward in fp32 to avoid bf16 numerical instability
         loss.float().backward()
 
-        if (step + 1) % grad_accum == 0 or (step + 1) == len(dataloader):
+        if (step + 1) % grad_accum == 0 or is_last_batch:
             # Check for nan gradients before stepping
             has_nan_grad = False
             bad_param_name = None
@@ -296,6 +312,11 @@ def train_one_epoch(
                     "skipping step and zeroing gradients"
                 )
                 optimizer.zero_grad()
+                if max_batches is not None:
+                    raise RuntimeError(
+                        "Smoke test produced non-finite gradients in "
+                        f"'{bad_param_name}'; inspect train.log."
+                    )
             else:
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                 if grad_norm > max_grad_norm * 0.9:
@@ -329,6 +350,8 @@ def train_one_epoch(
                     "train/step": step + 1,
                     "train/epoch": epoch,
                 })
+        if is_last_batch:
+            break
 
     avg_loss = total_loss / max(num_batches, 1)
     if runtime.is_main_process:
@@ -361,6 +384,8 @@ def main():
         log_file=str(output_dir / "train.log") if runtime.is_main_process else None,
     )
     if runtime.is_main_process:
+        if args.smoke_test:
+            logger.info("Smoke-test mode: running exactly one training batch.")
         logger.info(f"Config: {cfg}")
         logger.info(
             f"Runtime: device={device}, backend={runtime.backend}, "
@@ -410,8 +435,11 @@ def main():
 
     # Optimizer & scheduler
     grad_accum = cfg.get("gradient_accumulation_steps", 1)
-    steps_per_epoch = optimizer_steps_per_epoch(len(dataloader), grad_accum)
-    total_steps = steps_per_epoch * cfg["epochs"]
+    max_batches = 1 if args.smoke_test else None
+    batches_per_epoch = min(len(dataloader), max_batches or len(dataloader))
+    steps_per_epoch = optimizer_steps_per_epoch(batches_per_epoch, grad_accum)
+    run_epochs = 1 if args.smoke_test else cfg["epochs"]
+    total_steps = steps_per_epoch * run_epochs
     warmup_steps = int(total_steps * cfg.get("warmup_ratio", 0.03))
 
     optimizer = AdamW(
@@ -449,7 +477,12 @@ def main():
 
     log_every = cfg.get("log_every", 50)
     max_grad_norm = cfg.get("max_grad_norm", 0.5)
-    for epoch in range(start_epoch, cfg["epochs"]):
+    end_epoch = (
+        min(cfg["epochs"], start_epoch + 1)
+        if args.smoke_test
+        else cfg["epochs"]
+    )
+    for epoch in range(start_epoch, end_epoch):
         set_dataloader_epoch(dataloader, epoch)
         train_one_epoch(
             model,
@@ -463,6 +496,7 @@ def main():
             log_every,
             wandb_run,
             max_grad_norm,
+            max_batches=max_batches,
         )
         global_step += steps_per_epoch
 

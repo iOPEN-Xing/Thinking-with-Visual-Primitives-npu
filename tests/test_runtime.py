@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from utils.runtime import (
+    _try_enable_npu,
     configure_offline_environment,
     create_distributed_sampler,
     device_memory_allocated,
@@ -140,6 +141,14 @@ class FakeDistributedSampler:
 
 
 class DeviceSelectionTests(unittest.TestCase):
+    def test_torch_npu_registration_is_attempted_even_when_namespace_exists(self):
+        fake_torch = FakeTorch(npu=True)
+
+        with patch("utils.runtime.importlib.import_module") as import_module:
+            _try_enable_npu(fake_torch)
+
+        import_module.assert_called_once_with("torch_npu")
+
     def test_auto_prefers_npu_over_cuda(self):
         selected = select_device_type(
             "auto",

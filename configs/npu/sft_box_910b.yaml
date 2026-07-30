@@ -1,0 +1,54 @@
+# Ascend 910B4: box/grounding expert SFT.
+model_name_or_path: "outputs/pretrain/final"
+freeze_vision_tower: true
+freeze_llm: false
+use_lora: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+  - "q_proj"
+  - "k_proj"
+  - "v_proj"
+  - "o_proj"
+  - "gate_proj"
+  - "up_proj"
+  - "down_proj"
+lora_dropout: 0.05
+torch_dtype: "bfloat16"
+load_in_4bit: false
+load_in_8bit: false
+
+datasets:
+  - path: "data/sft/grounding/sft_grounding.jsonl"
+    image_root: "data/coco/val"
+    task_type: "grounding"
+    weight: 1.0
+  - path: "data/sft/counting/counting_data.jsonl"
+    image_root: "data/coco/val"
+    task_type: "counting"
+    weight: 1.0
+  - path: "data/sft/spatial/spatial_data.jsonl"
+    image_root: "data/sft/spatial"
+    task_type: "spatial"
+    weight: 1.0
+
+total_samples: 40000
+batch_size: 1
+gradient_accumulation_steps: 2
+epochs: 5
+learning_rate: 5.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.03
+max_length: 1024
+image_size: 336
+num_workers: 2
+save_every: 1
+
+device: "auto"
+offline: true
+local_files_only: true
+attn_implementation: "eager"
+gradient_checkpointing: true
+find_unused_parameters: false
+pin_memory: false
+seed: 42

@@ -31,4 +31,4 @@ kl_coeff: 0.04
 max_new_tokens: 512
 
 save_every: 1
-device: "cuda"
+device: "auto"

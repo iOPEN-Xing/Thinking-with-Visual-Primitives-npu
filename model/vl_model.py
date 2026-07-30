@@ -11,6 +11,7 @@ Architecture flow:
   Image -> ViT -> (SpatialCompression) -> Projector -> LLM -> Text + Visual Primitives
 """
 
+import os
 from pathlib import Path
 from typing import Optional, Dict, List, Union
 import torch
@@ -58,6 +59,7 @@ class VisualPrimitiveVLM(nn.Module):
         load_in_4bit: bool = False,
         load_in_8bit: bool = False,
         local_files_only: Optional[bool] = None,
+        base_model_path_override: Optional[str] = None,
         attn_implementation: Optional[str] = None,
         gradient_checkpointing: bool = True,
     ):
@@ -65,6 +67,9 @@ class VisualPrimitiveVLM(nn.Module):
         self.model_name_or_path = model_name_or_path
         self.use_spatial_compression = use_spatial_compression
         self.local_files_only = offline_enabled(local_files_only)
+        base_model_path_override = (
+            base_model_path_override or os.environ.get("TVP_BASE_MODEL_PATH")
+        )
 
         if isinstance(device_map, str) and device_map != "auto":
             validate_quantization(device_map, load_in_4bit, load_in_8bit)
@@ -102,7 +107,10 @@ class VisualPrimitiveVLM(nn.Module):
                 model_name_or_path,
                 local_files_only=self.local_files_only,
             )
-            base_model_path = peft_config.base_model_name_or_path
+            base_model_path = (
+                base_model_path_override or peft_config.base_model_name_or_path
+            )
+            peft_config.base_model_name_or_path = base_model_path
             # Load base model, resize embeddings, then load adapter
             self.vlm = AutoModelForVision2Seq.from_pretrained(base_model_path, **load_kwargs)
             self.vlm.resize_token_embeddings(len(self.tokenizer))
@@ -116,6 +124,8 @@ class VisualPrimitiveVLM(nn.Module):
                 is_trainable=True,
                 local_files_only=self.local_files_only,
             )
+            for adapter_config in self.vlm.peft_config.values():
+                adapter_config.base_model_name_or_path = base_model_path
             self.base_model_path = base_model_path
             self.tokenizer.base_model_path = base_model_path
         else:

@@ -46,4 +46,4 @@ max_length: 2048
 image_size: 448
 num_workers: 2
 save_every: 1
-device: "cuda"
+device: "auto"
