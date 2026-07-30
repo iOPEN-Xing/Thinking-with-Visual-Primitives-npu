@@ -24,7 +24,7 @@ from transformers import (
 from .special_tokens import add_special_tokens, SPECIAL_TOKENS
 from .spatial_compression import SpatialCompression
 from .vision_projector import MLPProjector
-from utils.runtime import offline_enabled, validate_quantization
+from utils.runtime import offline_enabled, unwrap_model, validate_quantization
 
 
 def _maybe_bnb_config(torch_dtype, load_in_4bit: bool = False, load_in_8bit: bool = False):
@@ -262,7 +262,7 @@ class VisualPrimitiveVLM(nn.Module):
 
     def save_pretrained(self, save_directory: str):
         """Save model and tokenizer."""
-        self.vlm.save_pretrained(save_directory)
+        unwrap_model(self.vlm).save_pretrained(save_directory)
         self.tokenizer.save_pretrained(save_directory)
 
     @classmethod

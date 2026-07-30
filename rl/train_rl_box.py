@@ -26,6 +26,15 @@ from data.transforms import ImageTransform
 from rl.grpo_trainer import GRPOTrainer
 from rl.reward_models import build_reward_models
 from utils.logging import setup_logger
+from utils.runtime import (
+    configure_offline_environment,
+    create_distributed_sampler,
+    finish_runtime,
+    initialize_runtime,
+    validate_quantization,
+    wrap_model,
+)
+from utils.training import save_pretrained_if_main, set_dataloader_epoch
 
 
 def parse_args():
@@ -40,7 +49,8 @@ def load_config(path):
         return yaml.safe_load(f)
 
 
-def build_model(cfg):
+def build_model(cfg, device, gradient_checkpointing=True):
+    quantized = cfg.get("load_in_4bit", False) or cfg.get("load_in_8bit", False)
     model = VisualPrimitiveVLM(
         model_name_or_path=cfg["model_name_or_path"],
         freeze_vision_tower=True,
@@ -48,11 +58,15 @@ def build_model(cfg):
         torch_dtype=getattr(torch, cfg.get("torch_dtype", "bfloat16")),
         load_in_4bit=cfg.get("load_in_4bit", False),
         load_in_8bit=cfg.get("load_in_8bit", False),
+        device_map=str(device) if quantized else None,
+        local_files_only=cfg.get("local_files_only", cfg.get("offline", False)),
+        attn_implementation=cfg.get("attn_implementation"),
+        gradient_checkpointing=gradient_checkpointing,
     )
     return model
 
 
-def build_dataloader(cfg, tokenizer):
+def build_dataloader(cfg, tokenizer, runtime):
     datasets = []
     weights = []
     for ds_cfg in cfg["datasets"]:
@@ -74,40 +88,70 @@ def build_dataloader(cfg, tokenizer):
         tokenizer=tokenizer,
         image_transform=transform,
         max_length=cfg.get("max_length", 2048),
+        local_files_only=cfg.get("local_files_only", cfg.get("offline", False)),
+        require_processor=True,
+    )
+    sampler = create_distributed_sampler(
+        dataset,
+        runtime,
+        shuffle=True,
+        seed=cfg.get("seed", 42),
     )
     return DataLoader(
         dataset,
         batch_size=cfg["batch_size"],
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         num_workers=cfg.get("num_workers", 4),
         collate_fn=collator,
-        pin_memory=True,
+        pin_memory=cfg.get("pin_memory", runtime.device.type == "cuda"),
     )
 
 
 def main():
     args = parse_args()
     cfg = load_config(args.config)
+    configure_offline_environment(cfg.get("offline", False))
+    runtime = initialize_runtime(
+        cfg.get("device", "auto"),
+        seed=cfg.get("seed", 42),
+    )
+    device = runtime.device
+    validate_quantization(
+        device,
+        cfg.get("load_in_4bit", False),
+        cfg.get("load_in_8bit", False),
+    )
+
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    logger = setup_logger("rl_box", log_file=str(output_dir / "train.log"))
-    device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
+    logger = setup_logger(
+        f"rl_box.rank{runtime.rank}",
+        log_file=str(output_dir / "train.log") if runtime.is_main_process else None,
+    )
 
     # Load policy and reference models
-    policy = build_model(cfg)
-    policy.to(device)
+    policy = build_model(cfg, device, gradient_checkpointing=True)
+    ref_model = build_model(cfg, device, gradient_checkpointing=False)
 
-    ref_model = build_model(cfg)
-    ref_model.to(device)
+    quantized = cfg.get("load_in_4bit", False) or cfg.get("load_in_8bit", False)
+    if not quantized:
+        policy.to(device)
+        ref_model.to(device)
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad = False
 
     tokenizer = policy.tokenizer
-    dataloader = build_dataloader(cfg, tokenizer)
+    dataloader = build_dataloader(cfg, tokenizer, runtime)
 
     reward_fns = build_reward_models(task_type="mixed")
+    policy.vlm = wrap_model(
+        policy.vlm,
+        runtime,
+        find_unused_parameters=cfg.get("find_unused_parameters", False),
+    )
 
     trainer = GRPOTrainer(
         model=policy.vlm,
@@ -118,18 +162,21 @@ def main():
         kl_coeff=cfg.get("kl_coeff", 0.04),
         lr=cfg.get("learning_rate", 1e-6),
         device=device,
+        is_main_process=runtime.is_main_process,
     )
 
     for epoch in range(cfg["epochs"]):
+        set_dataloader_epoch(dataloader, epoch)
         stats = trainer.train_epoch(dataloader, max_new_tokens=cfg.get("max_new_tokens", 512))
-        logger.info(f"Epoch {epoch}: {stats}")
+        if runtime.is_main_process:
+            logger.info(f"Epoch {epoch}: {stats}")
         if (epoch + 1) % cfg.get("save_every", 1) == 0:
             save_dir = output_dir / f"epoch_{epoch}"
-            save_dir.mkdir(exist_ok=True)
-            policy.save_pretrained(str(save_dir))
+            save_pretrained_if_main(policy, save_dir, runtime)
 
-    policy.save_pretrained(str(output_dir / "final"))
-    logger.info("RL (box) training complete.")
+    if save_pretrained_if_main(policy, output_dir / "final", runtime):
+        logger.info("RL (box) training complete.")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":

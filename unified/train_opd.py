@@ -28,6 +28,21 @@ from data.datasets_sft import JSONLSFTDataset, MixedSFTDataset
 from data.collators import ConversationCollator
 from data.transforms import ImageTransform
 from utils.logging import setup_logger
+from utils.runtime import (
+    configure_offline_environment,
+    create_distributed_sampler,
+    empty_device_cache,
+    finish_runtime,
+    initialize_runtime,
+    move_tensors_to_device,
+    validate_quantization,
+    wrap_model,
+)
+from utils.training import (
+    optimizer_steps_per_epoch,
+    save_pretrained_if_main,
+    set_dataloader_epoch,
+)
 
 
 def parse_args():
@@ -42,7 +57,8 @@ def load_config(path):
         return yaml.safe_load(f)
 
 
-def build_model(cfg):
+def build_model(cfg, device):
+    quantized = cfg.get("load_in_4bit", False) or cfg.get("load_in_8bit", False)
     model = VisualPrimitiveVLM(
         model_name_or_path=cfg["student_model"],
         freeze_vision_tower=cfg.get("freeze_vision_tower", True),
@@ -50,20 +66,33 @@ def build_model(cfg):
         torch_dtype=getattr(torch, cfg.get("torch_dtype", "bfloat16")),
         load_in_4bit=cfg.get("load_in_4bit", False),
         load_in_8bit=cfg.get("load_in_8bit", False),
+        device_map=str(device) if quantized else None,
+        local_files_only=cfg.get("local_files_only", cfg.get("offline", False)),
+        attn_implementation=cfg.get("attn_implementation"),
+        gradient_checkpointing=cfg.get("gradient_checkpointing", True),
     )
     return model
 
 
 def build_teacher_models(cfg, device):
     teachers = []
+    quantized = cfg.get("load_in_4bit", False) or cfg.get("load_in_8bit", False)
     for path in cfg["teacher_models"]:
         t = VisualPrimitiveVLM(
             model_name_or_path=path,
             torch_dtype=getattr(torch, cfg.get("torch_dtype", "bfloat16")),
-            device_map=str(device),
+            device_map=str(device) if quantized else None,
             load_in_4bit=cfg.get("load_in_4bit", False),
             load_in_8bit=cfg.get("load_in_8bit", False),
+            local_files_only=cfg.get(
+                "local_files_only",
+                cfg.get("offline", False),
+            ),
+            attn_implementation=cfg.get("attn_implementation"),
+            gradient_checkpointing=False,
         )
+        if not quantized:
+            t.to(device)
         t.eval()
         for p in t.parameters():
             p.requires_grad = False
@@ -71,7 +100,7 @@ def build_teacher_models(cfg, device):
     return teachers
 
 
-def build_dataloader(cfg, tokenizer):
+def build_dataloader(cfg, tokenizer, runtime):
     datasets = []
     weights = []
     for ds_cfg in cfg["datasets"]:
@@ -87,13 +116,23 @@ def build_dataloader(cfg, tokenizer):
         tokenizer=tokenizer,
         image_transform=ImageTransform(cfg.get("image_size", 448)),
         max_length=cfg.get("max_length", 2048),
+        local_files_only=cfg.get("local_files_only", cfg.get("offline", False)),
+        require_processor=True,
+    )
+    sampler = create_distributed_sampler(
+        dataset,
+        runtime,
+        shuffle=True,
+        seed=cfg.get("seed", 42),
     )
     return DataLoader(
         dataset,
         batch_size=cfg["batch_size"],
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         num_workers=cfg.get("num_workers", 4),
         collate_fn=collator,
+        pin_memory=cfg.get("pin_memory", runtime.device.type == "cuda"),
     )
 
 
@@ -129,14 +168,30 @@ def compute_distill_loss(student_logits, teacher_logits, labels, temperature=2.0
 def main():
     args = parse_args()
     cfg = load_config(args.config)
+    configure_offline_environment(cfg.get("offline", False))
+    runtime = initialize_runtime(
+        cfg.get("device", "auto"),
+        seed=cfg.get("seed", 42),
+    )
+    device = runtime.device
+    validate_quantization(
+        device,
+        cfg.get("load_in_4bit", False),
+        cfg.get("load_in_8bit", False),
+    )
+
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    logger = setup_logger("opd", log_file=str(output_dir / "train.log"))
-    device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
+    logger = setup_logger(
+        f"opd.rank{runtime.rank}",
+        log_file=str(output_dir / "train.log") if runtime.is_main_process else None,
+    )
 
-    student = build_model(cfg)
-    student.to(device)
+    student = build_model(cfg, device)
+    quantized = cfg.get("load_in_4bit", False) or cfg.get("load_in_8bit", False)
+    if not quantized:
+        student.to(device)
     teachers = build_teacher_models(cfg, device)
     teacher_weights = cfg.get("teacher_weights", [1.0 / len(teachers)] * len(teachers))
     temperature = cfg.get("temperature", 2.0)
@@ -144,9 +199,10 @@ def main():
     grad_accum = cfg.get("gradient_accumulation_steps", 16)
 
     tokenizer = student.tokenizer
-    dataloader = build_dataloader(cfg, tokenizer)
+    dataloader = build_dataloader(cfg, tokenizer, runtime)
 
-    total_steps = (len(dataloader) // grad_accum) * cfg["epochs"]
+    steps_per_epoch = optimizer_steps_per_epoch(len(dataloader), grad_accum)
+    total_steps = steps_per_epoch * cfg["epochs"]
     warmup_steps = int(total_steps * cfg.get("warmup_ratio", 0.03))
     optimizer = AdamW(
         [p for p in student.parameters() if p.requires_grad],
@@ -156,20 +212,37 @@ def main():
     scheduler = get_cosine_schedule_with_warmup(
         optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_steps
     )
+    student = wrap_model(
+        student,
+        runtime,
+        find_unused_parameters=cfg.get("find_unused_parameters", False),
+    )
 
-    logger.info(f"Config: temperature={temperature}, ce_coeff={ce_coeff}, "
-                f"grad_accum={grad_accum}, lr={cfg['learning_rate']}, "
-                f"total_steps={total_steps}")
+    if runtime.is_main_process:
+        logger.info(
+            f"Config: temperature={temperature}, ce_coeff={ce_coeff}, "
+            f"grad_accum={grad_accum}, lr={cfg['learning_rate']}, "
+            f"total_steps={total_steps}, device={device}, "
+            f"world_size={runtime.world_size}"
+        )
 
     for epoch in range(cfg["epochs"]):
+        set_dataloader_epoch(dataloader, epoch)
         student.train()
         total_loss = 0.0
         total_kl = 0.0
         total_ce = 0.0
         num_batches = 0
-        pbar = tqdm(dataloader, desc=f"Epoch {epoch}")
+        pbar = tqdm(
+            dataloader,
+            desc=f"Epoch {epoch}",
+            disable=not runtime.is_main_process,
+        )
         for step, batch in enumerate(pbar):
-            model_inputs = {k: v.to(device) for k, v in batch.items() if isinstance(v, torch.Tensor)}
+            batch = move_tensors_to_device(batch, device)
+            model_inputs = {
+                k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
+            }
 
             # Student forward (with gradients)
             student_outputs = student(**model_inputs)
@@ -216,20 +289,21 @@ def main():
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
-                torch.cuda.empty_cache()
+                empty_device_cache(device)
 
             batch_loss = loss.item() * grad_accum
             total_loss += batch_loss
             total_kl += kl_loss.item()
             total_ce += ce_loss.item()
             num_batches += 1
-            pbar.set_postfix({
-                "loss": f"{batch_loss:.3f}",
-                "kl": f"{kl_loss.item():.3f}",
-                "ce": f"{ce_loss.item():.3f}",
-            })
+            if runtime.is_main_process:
+                pbar.set_postfix({
+                    "loss": f"{batch_loss:.3f}",
+                    "kl": f"{kl_loss.item():.3f}",
+                    "ce": f"{ce_loss.item():.3f}",
+                })
 
-            if (step + 1) % 50 == 0:
+            if runtime.is_main_process and (step + 1) % 50 == 0:
                 avg_l = total_loss / num_batches
                 avg_k = total_kl / num_batches
                 avg_c = total_ce / num_batches
@@ -243,15 +317,19 @@ def main():
         avg_loss = total_loss / max(num_batches, 1)
         avg_kl = total_kl / max(num_batches, 1)
         avg_ce = total_ce / max(num_batches, 1)
-        logger.info(f"Epoch {epoch} avg loss: {avg_loss:.4f} (kl={avg_kl:.4f}, ce={avg_ce:.4f})")
+        if runtime.is_main_process:
+            logger.info(
+                f"Epoch {epoch} avg loss: {avg_loss:.4f} "
+                f"(kl={avg_kl:.4f}, ce={avg_ce:.4f})"
+            )
 
         if (epoch + 1) % cfg.get("save_every", 1) == 0:
             save_dir = output_dir / f"epoch_{epoch}"
-            save_dir.mkdir(exist_ok=True)
-            student.save_pretrained(str(save_dir))
+            save_pretrained_if_main(student, save_dir, runtime)
 
-    student.save_pretrained(str(output_dir / "final"))
-    logger.info("OPD training complete.")
+    if save_pretrained_if_main(student, output_dir / "final", runtime):
+        logger.info("OPD training complete.")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 from tqdm import tqdm
+from utils.runtime import unwrap_model
 
 
 class GRPOTrainer:
@@ -36,6 +37,7 @@ class GRPOTrainer:
         clip_eps: float = 0.2,
         lr: float = 1e-6,
         device: str = "cuda",
+        is_main_process: bool = True,
     ):
         self.model = model
         self.ref_model = ref_model
@@ -45,6 +47,7 @@ class GRPOTrainer:
         self.kl_coeff = kl_coeff
         self.clip_eps = clip_eps
         self.device = device
+        self.is_main_process = is_main_process
 
         self.optimizer = torch.optim.AdamW(
             [p for p in model.parameters() if p.requires_grad],
@@ -72,16 +75,16 @@ class GRPOTrainer:
         We work around by temporarily enabling cache and eval mode.
         """
         all_texts = []
+        generation_model = unwrap_model(self.model)
         was_training = self.model.training
-        original_use_cache = getattr(self.model.config, 'use_cache', None)
+        original_use_cache = getattr(generation_model.config, "use_cache", None)
         
         self.model.eval()
-        if hasattr(self.model, 'config'):
-            self.model.config.use_cache = True
+        generation_model.config.use_cache = True
         
         try:
             for _ in range(self.group_size):
-                outputs = self.model.generate(
+                outputs = unwrap_model(self.model).generate(
                     pixel_values=pixel_values,
                     input_ids=input_ids,
                     attention_mask=attention_mask,
@@ -101,7 +104,7 @@ class GRPOTrainer:
             if was_training:
                 self.model.train()
             if original_use_cache is not None:
-                self.model.config.use_cache = original_use_cache
+                generation_model.config.use_cache = original_use_cache
         
         return all_texts
 
@@ -255,7 +258,11 @@ class GRPOTrainer:
         self.model.train()
         stats = {"loss": 0.0, "mean_reward": 0.0}
         count = 0
-        pbar = tqdm(dataloader, desc="RL Training")
+        pbar = tqdm(
+            dataloader,
+            desc="RL Training",
+            disable=not self.is_main_process,
+        )
         for batch in pbar:
             input_ids = batch["input_ids"].to(self.device)
             attention_mask = batch["attention_mask"].to(self.device)
@@ -275,6 +282,9 @@ class GRPOTrainer:
             for k in stats:
                 stats[k] += step_stats[k]
             count += 1
-            pbar.set_postfix({k: f"{v/count:.4f}" for k, v in stats.items()})
+            if self.is_main_process:
+                pbar.set_postfix({
+                    k: f"{value/count:.4f}" for k, value in stats.items()
+                })
 
         return {k: v / max(count, 1) for k, v in stats.items()}

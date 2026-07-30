@@ -26,6 +26,20 @@ from model import VisualPrimitiveVLM
 from data.collators import ConversationCollator
 from data.transforms import ImageTransform
 from utils.logging import setup_logger
+from utils.runtime import (
+    configure_offline_environment,
+    create_distributed_sampler,
+    finish_runtime,
+    initialize_runtime,
+    move_tensors_to_device,
+    validate_quantization,
+    wrap_model,
+)
+from utils.training import (
+    optimizer_steps_per_epoch,
+    save_pretrained_if_main,
+    set_dataloader_epoch,
+)
 
 
 class RFTDataset(Dataset):
@@ -62,7 +76,8 @@ def load_config(path):
         return yaml.safe_load(f)
 
 
-def build_model(cfg):
+def build_model(cfg, device):
+    quantized = cfg.get("load_in_4bit", False) or cfg.get("load_in_8bit", False)
     model = VisualPrimitiveVLM(
         model_name_or_path=cfg["base_model"],
         freeze_vision_tower=cfg.get("freeze_vision_tower", True),
@@ -70,8 +85,15 @@ def build_model(cfg):
         torch_dtype=getattr(torch, cfg.get("torch_dtype", "bfloat16")),
         load_in_4bit=cfg.get("load_in_4bit", False),
         load_in_8bit=cfg.get("load_in_8bit", False),
+        device_map=str(device) if quantized else None,
+        local_files_only=cfg.get("local_files_only", cfg.get("offline", False)),
+        attn_implementation=cfg.get("attn_implementation"),
+        gradient_checkpointing=cfg.get("gradient_checkpointing", True),
     )
-    if cfg.get("use_lora", False):
+    has_pretrained_lora = any(
+        "lora" in name for name, _ in model.vlm.named_parameters()
+    )
+    if cfg.get("use_lora", False) and not has_pretrained_lora:
         lora_cfg = LoraConfig(
             r=cfg.get("lora_r", 64),
             lora_alpha=cfg.get("lora_alpha", 128),
@@ -87,14 +109,30 @@ def build_model(cfg):
 def main():
     args = parse_args()
     cfg = load_config(args.config)
+    configure_offline_environment(cfg.get("offline", False))
+    runtime = initialize_runtime(
+        cfg.get("device", "auto"),
+        seed=cfg.get("seed", 42),
+    )
+    device = runtime.device
+    validate_quantization(
+        device,
+        cfg.get("load_in_4bit", False),
+        cfg.get("load_in_8bit", False),
+    )
+
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    logger = setup_logger("rft", log_file=str(output_dir / "train.log"))
-    device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
+    logger = setup_logger(
+        f"rft.rank{runtime.rank}",
+        log_file=str(output_dir / "train.log") if runtime.is_main_process else None,
+    )
 
-    model = build_model(cfg)
-    model.to(device)
+    model = build_model(cfg, device)
+    quantized = cfg.get("load_in_4bit", False) or cfg.get("load_in_8bit", False)
+    if not quantized:
+        model.to(device)
     tokenizer = model.tokenizer
 
     dataset = RFTDataset(cfg["rft_data_path"], min_reward=cfg.get("min_reward", 0.5))
@@ -102,17 +140,28 @@ def main():
         tokenizer=tokenizer,
         image_transform=ImageTransform(cfg.get("image_size", 448)),
         max_length=cfg.get("max_length", 4096),
+        local_files_only=cfg.get("local_files_only", cfg.get("offline", False)),
+        require_processor=True,
+    )
+    sampler = create_distributed_sampler(
+        dataset,
+        runtime,
+        shuffle=True,
+        seed=cfg.get("seed", 42),
     )
     dataloader = DataLoader(
         dataset,
         batch_size=cfg["batch_size"],
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         num_workers=cfg.get("num_workers", 4),
         collate_fn=collator,
+        pin_memory=cfg.get("pin_memory", device.type == "cuda"),
     )
 
     grad_accum = cfg.get("gradient_accumulation_steps", 1)
-    total_steps = (len(dataloader) // grad_accum) * cfg["epochs"]
+    steps_per_epoch = optimizer_steps_per_epoch(len(dataloader), grad_accum)
+    total_steps = steps_per_epoch * cfg["epochs"]
     warmup_steps = int(total_steps * cfg.get("warmup_ratio", 0.03))
     optimizer = AdamW(
         [p for p in model.parameters() if p.requires_grad],
@@ -122,17 +171,26 @@ def main():
     scheduler = get_cosine_schedule_with_warmup(
         optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_steps
     )
+    model = wrap_model(
+        model,
+        runtime,
+        find_unused_parameters=cfg.get("find_unused_parameters", False),
+    )
 
     for epoch in range(cfg["epochs"]):
+        set_dataloader_epoch(dataloader, epoch)
         model.train()
         total_loss = 0.0
-        pbar = tqdm(dataloader, desc=f"Epoch {epoch}")
+        pbar = tqdm(
+            dataloader,
+            desc=f"Epoch {epoch}",
+            disable=not runtime.is_main_process,
+        )
         for step, batch in enumerate(pbar):
-            input_ids = batch["input_ids"].to(device)
-            attention_mask = batch["attention_mask"].to(device)
-            labels = batch["labels"].to(device)
-            # Move all tensor items to device and pass to model
-            model_inputs = {k: v.to(device) for k, v in batch.items() if isinstance(v, torch.Tensor)}
+            batch = move_tensors_to_device(batch, device)
+            model_inputs = {
+                k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
+            }
             outputs = model(**model_inputs)
             loss = outputs.loss / grad_accum
             loss.backward()
@@ -144,18 +202,20 @@ def main():
                 optimizer.zero_grad()
 
             total_loss += loss.item() * grad_accum
-            pbar.set_postfix({"loss": loss.item() * grad_accum})
+            if runtime.is_main_process:
+                pbar.set_postfix({"loss": loss.item() * grad_accum})
 
         avg_loss = total_loss / len(dataloader)
-        logger.info(f"Epoch {epoch} avg loss: {avg_loss:.4f}")
+        if runtime.is_main_process:
+            logger.info(f"Epoch {epoch} avg loss: {avg_loss:.4f}")
 
         if (epoch + 1) % cfg.get("save_every", 1) == 0:
             save_dir = output_dir / f"epoch_{epoch}"
-            save_dir.mkdir(exist_ok=True)
-            model.save_pretrained(str(save_dir))
+            save_pretrained_if_main(model, save_dir, runtime)
 
-    model.save_pretrained(str(output_dir / "final"))
-    logger.info("RFT training complete.")
+    if save_pretrained_if_main(model, output_dir / "final", runtime):
+        logger.info("RFT training complete.")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":
