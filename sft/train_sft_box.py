@@ -28,7 +28,21 @@ from data.datasets_sft import JSONLSFTDataset, MixedSFTDataset
 from data.collators import ConversationCollator
 from data.transforms import ImageTransform
 from utils.logging import setup_logger
-from utils.checkpoint import save_checkpoint, load_checkpoint
+from utils.checkpoint import load_checkpoint
+from utils.runtime import (
+    configure_offline_environment,
+    create_distributed_sampler,
+    finish_runtime,
+    initialize_runtime,
+    move_tensors_to_device,
+    validate_quantization,
+    wrap_model,
+)
+from utils.training import (
+    optimizer_steps_per_epoch,
+    save_pretrained_if_main,
+    set_dataloader_epoch,
+)
 
 
 def parse_args():
@@ -44,14 +58,19 @@ def load_config(config_path: str):
         return yaml.safe_load(f)
 
 
-def build_model(cfg: dict):
+def build_model(cfg: dict, device, model_path=None):
+    quantized = cfg.get("load_in_4bit", False) or cfg.get("load_in_8bit", False)
     model = VisualPrimitiveVLM(
-        model_name_or_path=cfg["model_name_or_path"],
+        model_name_or_path=model_path or cfg["model_name_or_path"],
         freeze_vision_tower=cfg.get("freeze_vision_tower", True),
         freeze_llm=cfg.get("freeze_llm", False),
         torch_dtype=getattr(torch, cfg.get("torch_dtype", "bfloat16")),
         load_in_4bit=cfg.get("load_in_4bit", False),
         load_in_8bit=cfg.get("load_in_8bit", False),
+        device_map=str(device) if quantized else None,
+        local_files_only=cfg.get("local_files_only", cfg.get("offline", False)),
+        attn_implementation=cfg.get("attn_implementation"),
+        gradient_checkpointing=cfg.get("gradient_checkpointing", True),
     )
     has_pretrained_lora = any("lora" in n for n, _ in model.vlm.named_parameters())
     if cfg.get("use_lora", False) and not has_pretrained_lora:
@@ -79,7 +98,7 @@ def build_model(cfg: dict):
     return model
 
 
-def build_dataloader(cfg: dict, tokenizer):
+def build_dataloader(cfg: dict, tokenizer, runtime):
     datasets = []
     weights = []
 
@@ -106,32 +125,54 @@ def build_dataloader(cfg: dict, tokenizer):
         tokenizer=tokenizer,
         image_transform=transform,
         max_length=cfg.get("max_length", 4096),
+        local_files_only=cfg.get("local_files_only", cfg.get("offline", False)),
+        require_processor=True,
+    )
+    sampler = create_distributed_sampler(
+        dataset,
+        runtime,
+        shuffle=True,
+        seed=cfg.get("seed", 42),
     )
 
     loader = DataLoader(
         dataset,
         batch_size=cfg["batch_size"],
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         num_workers=cfg.get("num_workers", 4),
         collate_fn=collator,
-        pin_memory=True,
+        pin_memory=cfg.get("pin_memory", runtime.device.type == "cuda"),
     )
     return loader
 
 
-def train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch, logger, grad_accum=1,
-                       output_dir=None, save_every_n_steps=1000):
+def train_one_epoch(
+    model,
+    dataloader,
+    optimizer,
+    scheduler,
+    runtime,
+    epoch,
+    logger,
+    grad_accum=1,
+    output_dir=None,
+    save_every_n_steps=1000,
+):
     model.train()
     total_loss = 0.0
     num_batches = 0
 
-    pbar = tqdm(dataloader, desc=f"Epoch {epoch}")
+    pbar = tqdm(
+        dataloader,
+        desc=f"Epoch {epoch}",
+        disable=not runtime.is_main_process,
+    )
     for step, batch in enumerate(pbar):
-        input_ids = batch["input_ids"].to(device)
-        attention_mask = batch["attention_mask"].to(device)
-        labels = batch["labels"].to(device)
-        # Move all tensor items to device and pass to model
-        model_inputs = {k: v.to(device) for k, v in batch.items() if isinstance(v, torch.Tensor)}
+        batch = move_tensors_to_device(batch, runtime.device)
+        model_inputs = {
+            k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
+        }
         outputs = model(**model_inputs)
         loss = outputs.loss / grad_accum
         loss.backward()
@@ -144,37 +185,74 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch, logg
 
         total_loss += loss.item() * grad_accum
         num_batches += 1
-        pbar.set_postfix({"loss": loss.item() * grad_accum, "lr": scheduler.get_last_lr()[0]})
+        if runtime.is_main_process:
+            pbar.set_postfix({
+                "loss": loss.item() * grad_accum,
+                "lr": scheduler.get_last_lr()[0],
+            })
 
         # Save intermediate checkpoint every N steps to avoid losing progress on crash
         if output_dir and save_every_n_steps > 0 and (step + 1) % save_every_n_steps == 0:
             ckpt_dir = Path(output_dir) / f"epoch_{epoch}_step_{step + 1}"
-            ckpt_dir.mkdir(exist_ok=True, parents=True)
-            model.save_pretrained(str(ckpt_dir))
-            logger.info(f"Checkpoint saved to {ckpt_dir}")
+            if save_pretrained_if_main(model, ckpt_dir, runtime):
+                logger.info(f"Checkpoint saved to {ckpt_dir}")
 
     avg_loss = total_loss / max(num_batches, 1)
-    logger.info(f"Epoch {epoch} avg loss: {avg_loss:.4f}")
+    if runtime.is_main_process:
+        logger.info(f"Epoch {epoch} avg loss: {avg_loss:.4f}")
     return avg_loss
 
 
 def main():
     args = parse_args()
     cfg = load_config(args.config)
+    configure_offline_environment(cfg.get("offline", False))
+    runtime = initialize_runtime(
+        cfg.get("device", "auto"),
+        seed=cfg.get("seed", 42),
+    )
+    device = runtime.device
+    validate_quantization(
+        device,
+        cfg.get("load_in_4bit", False),
+        cfg.get("load_in_8bit", False),
+    )
+
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    logger = setup_logger("sft_box", log_file=str(output_dir / "train.log"))
-    logger.info(f"Config: {cfg}")
+    logger = setup_logger(
+        f"sft_box.rank{runtime.rank}",
+        log_file=str(output_dir / "train.log") if runtime.is_main_process else None,
+    )
+    if runtime.is_main_process:
+        logger.info(f"Config: {cfg}")
+        logger.info(
+            f"Runtime: device={device}, backend={runtime.backend}, "
+            f"world_size={runtime.world_size}"
+        )
 
-    device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
-    model = build_model(cfg)
-    model.to(device)
+    resume_path = Path(args.resume) if args.resume else None
+    adapter_resume = bool(
+        resume_path
+        and resume_path.is_dir()
+        and (resume_path / "adapter_config.json").exists()
+    )
+    model = build_model(
+        cfg,
+        device,
+        model_path=str(resume_path) if adapter_resume else None,
+    )
+    quantized = cfg.get("load_in_4bit", False) or cfg.get("load_in_8bit", False)
+    if not quantized:
+        model.to(device)
     tokenizer = model.tokenizer
 
-    dataloader = build_dataloader(cfg, tokenizer)
+    dataloader = build_dataloader(cfg, tokenizer, runtime)
 
-    total_steps = len(dataloader) * cfg["epochs"]
+    grad_accum = cfg.get("gradient_accumulation_steps", 1)
+    steps_per_epoch = optimizer_steps_per_epoch(len(dataloader), grad_accum)
+    total_steps = steps_per_epoch * cfg["epochs"]
     warmup_steps = int(total_steps * cfg.get("warmup_ratio", 0.03))
     optimizer = AdamW(
         [p for p in model.parameters() if p.requires_grad],
@@ -187,21 +265,50 @@ def main():
     )
 
     start_epoch = 0
-    if args.resume:
-        start_epoch, _ = load_checkpoint(args.resume, model, optimizer, scheduler, device)
-        start_epoch += 1
+    if resume_path:
+        if adapter_resume:
+            if resume_path.name.startswith("epoch_"):
+                start_epoch = int(resume_path.name.split("_")[-1]) + 1
+            logger.info(
+                f"Resumed PEFT adapter from {resume_path}, "
+                f"starting at epoch {start_epoch}"
+            )
+        else:
+            start_epoch, _ = load_checkpoint(
+                args.resume,
+                model,
+                optimizer,
+                scheduler,
+                device,
+            )
+            start_epoch += 1
 
-    grad_accum = cfg.get("gradient_accumulation_steps", 1)
+    model = wrap_model(
+        model,
+        runtime,
+        find_unused_parameters=cfg.get("find_unused_parameters", False),
+    )
+
     for epoch in range(start_epoch, cfg["epochs"]):
-        avg_loss = train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch, logger, grad_accum)
+        set_dataloader_epoch(dataloader, epoch)
+        train_one_epoch(
+            model,
+            dataloader,
+            optimizer,
+            scheduler,
+            runtime,
+            epoch,
+            logger,
+            grad_accum,
+        )
         if (epoch + 1) % cfg.get("save_every", 1) == 0:
             save_dir = output_dir / f"epoch_{epoch}"
-            save_dir.mkdir(exist_ok=True)
-            model.save_pretrained(str(save_dir))
-            logger.info(f"Model saved to {save_dir}")
+            if save_pretrained_if_main(model, save_dir, runtime):
+                logger.info(f"Model saved to {save_dir}")
 
-    model.save_pretrained(str(output_dir / "final"))
-    logger.info("SFT (box) complete.")
+    if save_pretrained_if_main(model, output_dir / "final", runtime):
+        logger.info("SFT (box) complete.")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":
