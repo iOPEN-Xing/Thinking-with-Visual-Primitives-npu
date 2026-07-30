@@ -4,10 +4,90 @@ from unittest.mock import patch
 
 from utils.runtime import (
     configure_offline_environment,
+    empty_device_cache,
+    initialize_runtime,
     distributed_settings,
     select_device_type,
+    synchronize_device,
     validate_quantization,
 )
+
+
+class FakeDevice:
+    def __init__(self, spec):
+        self.type, separator, index = spec.partition(":")
+        self.index = int(index) if separator else None
+
+    def __str__(self):
+        if self.index is None:
+            return self.type
+        return f"{self.type}:{self.index}"
+
+
+class FakeBackend:
+    def __init__(self, available):
+        self.available = available
+        self.set_device_calls = []
+        self.empty_cache_calls = 0
+        self.synchronize_calls = 0
+        self.seed_calls = []
+
+    def is_available(self):
+        return self.available
+
+    def set_device(self, device):
+        self.set_device_calls.append(str(device))
+
+    def empty_cache(self):
+        self.empty_cache_calls += 1
+
+    def synchronize(self, device=None):
+        self.synchronize_calls += 1
+
+    def manual_seed_all(self, seed):
+        self.seed_calls.append(seed)
+
+
+class FakeDistributed:
+    def __init__(self):
+        self.init_calls = []
+        self.barrier_calls = 0
+        self.destroy_calls = 0
+
+    def is_available(self):
+        return True
+
+    def is_initialized(self):
+        return bool(self.init_calls) and self.destroy_calls == 0
+
+    def init_process_group(self, **kwargs):
+        self.init_calls.append(kwargs)
+
+    def barrier(self):
+        self.barrier_calls += 1
+
+    def destroy_process_group(self):
+        self.destroy_calls += 1
+
+
+class FakeTorch:
+    def __init__(self, npu=False, cuda=False, mps=False):
+        self.npu = FakeBackend(npu)
+        self.cuda = FakeBackend(cuda)
+        self.backends = type(
+            "Backends",
+            (),
+            {"mps": FakeBackend(mps)},
+        )()
+        self.distributed = FakeDistributed()
+        self.manual_seed_calls = []
+
+    @staticmethod
+    def device(spec):
+        return FakeDevice(spec)
+
+    def manual_seed(self, seed):
+        self.manual_seed_calls.append(seed)
 
 
 class DeviceSelectionTests(unittest.TestCase):
@@ -61,6 +141,65 @@ class DistributedSettingsTests(unittest.TestCase):
         self.assertEqual(settings.local_rank, 0)
         self.assertEqual(settings.world_size, 1)
         self.assertFalse(settings.distributed)
+
+    def test_multi_npu_runtime_uses_local_rank_and_hccl(self):
+        fake_torch = FakeTorch(npu=True, cuda=True)
+        env = {"RANK": "5", "LOCAL_RANK": "1", "WORLD_SIZE": "8"}
+
+        runtime = initialize_runtime(
+            "auto",
+            seed=123,
+            environ=env,
+            torch_module=fake_torch,
+        )
+
+        self.assertEqual(str(runtime.device), "npu:1")
+        self.assertEqual(runtime.backend, "hccl")
+        self.assertFalse(runtime.is_main_process)
+        self.assertEqual(fake_torch.npu.set_device_calls, ["npu:1"])
+        self.assertEqual(
+            fake_torch.distributed.init_calls,
+            [{"backend": "hccl", "init_method": "env://"}],
+        )
+        self.assertEqual(fake_torch.manual_seed_calls, [128])
+        self.assertEqual(fake_torch.npu.seed_calls, [128])
+
+    def test_single_cuda_runtime_does_not_initialize_process_group(self):
+        fake_torch = FakeTorch(cuda=True)
+
+        runtime = initialize_runtime(
+            "auto",
+            seed=7,
+            environ={},
+            torch_module=fake_torch,
+        )
+
+        self.assertEqual(str(runtime.device), "cuda:0")
+        self.assertEqual(runtime.backend, "nccl")
+        self.assertTrue(runtime.is_main_process)
+        self.assertEqual(fake_torch.distributed.init_calls, [])
+
+
+class DeviceOperationTests(unittest.TestCase):
+    def test_cache_and_sync_are_dispatched_to_npu(self):
+        fake_torch = FakeTorch(npu=True)
+        device = FakeDevice("npu:0")
+
+        empty_device_cache(device, torch_module=fake_torch)
+        synchronize_device(device, torch_module=fake_torch)
+
+        self.assertEqual(fake_torch.npu.empty_cache_calls, 1)
+        self.assertEqual(fake_torch.npu.synchronize_calls, 1)
+
+    def test_cpu_cache_and_sync_are_noops(self):
+        fake_torch = FakeTorch()
+        device = FakeDevice("cpu")
+
+        empty_device_cache(device, torch_module=fake_torch)
+        synchronize_device(device, torch_module=fake_torch)
+
+        self.assertEqual(fake_torch.npu.empty_cache_calls, 0)
+        self.assertEqual(fake_torch.cuda.empty_cache_calls, 0)
 
 
 class OfflineEnvironmentTests(unittest.TestCase):

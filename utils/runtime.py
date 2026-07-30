@@ -1,13 +1,10 @@
-"""Runtime-independent configuration helpers.
-
-The torch/NPU-specific runtime is added in a separate increment.  The helpers in
-this section intentionally do not import torch so environment validation and
-unit tests can run even on a machine without the training stack installed.
-"""
+"""Device, offline and distributed runtime helpers."""
 
 from dataclasses import dataclass
+import importlib
 import os
-from typing import Mapping, Optional
+import random
+from typing import Any, Mapping, Optional
 
 
 @dataclass(frozen=True)
@@ -21,6 +18,35 @@ class DistributedSettings:
     @property
     def distributed(self) -> bool:
         return self.world_size > 1
+
+
+@dataclass(frozen=True)
+class RuntimeContext:
+    """Resolved execution context for one process."""
+
+    device: Any
+    settings: DistributedSettings
+    backend: str
+
+    @property
+    def rank(self) -> int:
+        return self.settings.rank
+
+    @property
+    def local_rank(self) -> int:
+        return self.settings.local_rank
+
+    @property
+    def world_size(self) -> int:
+        return self.settings.world_size
+
+    @property
+    def distributed(self) -> bool:
+        return self.settings.distributed
+
+    @property
+    def is_main_process(self) -> bool:
+        return self.rank == 0
 
 
 def distributed_settings(
@@ -102,3 +128,123 @@ def validate_quantization(
             f"on {device_type}. Disable load_in_4bit/load_in_8bit and use "
             "bfloat16 on Ascend NPU."
         )
+
+
+def _get_torch(torch_module=None):
+    if torch_module is not None:
+        return torch_module
+    try:
+        return importlib.import_module("torch")
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyTorch is not installed. Use the server's preinstalled "
+            "torch 2.5.1 + torch-npu 2.5.1 environment."
+        ) from exc
+
+
+def _try_enable_npu(torch_module) -> None:
+    if hasattr(torch_module, "npu"):
+        return
+    try:
+        importlib.import_module("torch_npu")
+    except ImportError:
+        return
+
+
+def _is_available(backend) -> bool:
+    checker = getattr(backend, "is_available", None)
+    if checker is None:
+        return False
+    try:
+        return bool(checker())
+    except Exception:
+        return False
+
+
+def device_availability(torch_module=None) -> dict:
+    """Return accelerator availability after registering torch_npu if present."""
+    torch_module = _get_torch(torch_module)
+    _try_enable_npu(torch_module)
+    mps_backend = getattr(getattr(torch_module, "backends", None), "mps", None)
+    return {
+        "npu": _is_available(getattr(torch_module, "npu", None)),
+        "cuda": _is_available(getattr(torch_module, "cuda", None)),
+        "mps": _is_available(mps_backend),
+    }
+
+
+def _backend_name(device_type: str) -> str:
+    return {"npu": "hccl", "cuda": "nccl"}.get(device_type, "gloo")
+
+
+def _accelerator_module(device, torch_module):
+    if device.type == "npu":
+        return getattr(torch_module, "npu", None)
+    if device.type == "cuda":
+        return getattr(torch_module, "cuda", None)
+    return None
+
+
+def seed_everything(seed: int, device, torch_module=None) -> None:
+    """Seed Python, torch and the selected accelerator for one process."""
+    torch_module = _get_torch(torch_module)
+    random.seed(seed)
+    torch_module.manual_seed(seed)
+    accelerator = _accelerator_module(device, torch_module)
+    manual_seed_all = getattr(accelerator, "manual_seed_all", None)
+    if manual_seed_all is not None:
+        manual_seed_all(seed)
+
+
+def initialize_runtime(
+    requested_device: Optional[str] = "auto",
+    seed: int = 42,
+    environ: Optional[Mapping[str, str]] = None,
+    torch_module=None,
+) -> RuntimeContext:
+    """Resolve the local device and initialize HCCL/NCCL when run by torchrun."""
+    torch_module = _get_torch(torch_module)
+    settings = distributed_settings(environ)
+    selected = select_device_type(
+        requested_device,
+        availability=device_availability(torch_module),
+    )
+    device_type = selected.split(":", 1)[0]
+    if device_type in {"npu", "cuda"} and ":" not in selected:
+        index = settings.local_rank if settings.distributed else 0
+        selected = f"{device_type}:{index}"
+    device = torch_module.device(selected)
+
+    accelerator = _accelerator_module(device, torch_module)
+    set_device = getattr(accelerator, "set_device", None)
+    if set_device is not None:
+        set_device(device)
+
+    backend = _backend_name(device.type)
+    if settings.distributed:
+        dist = torch_module.distributed
+        if not dist.is_available():
+            raise RuntimeError("torch.distributed is unavailable in this PyTorch build")
+        if not dist.is_initialized():
+            dist.init_process_group(backend=backend, init_method="env://")
+
+    seed_everything(seed + settings.rank, device, torch_module)
+    return RuntimeContext(device=device, settings=settings, backend=backend)
+
+
+def empty_device_cache(device, torch_module=None) -> None:
+    """Release unused blocks from the selected accelerator allocator."""
+    torch_module = _get_torch(torch_module)
+    accelerator = _accelerator_module(device, torch_module)
+    empty_cache = getattr(accelerator, "empty_cache", None)
+    if empty_cache is not None:
+        empty_cache()
+
+
+def synchronize_device(device, torch_module=None) -> None:
+    """Wait for queued work on CUDA/NPU; CPU and MPS are no-ops."""
+    torch_module = _get_torch(torch_module)
+    accelerator = _accelerator_module(device, torch_module)
+    synchronize = getattr(accelerator, "synchronize", None)
+    if synchronize is not None:
+        synchronize()
