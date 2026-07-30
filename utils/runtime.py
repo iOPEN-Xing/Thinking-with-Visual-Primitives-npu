@@ -248,3 +248,32 @@ def synchronize_device(device, torch_module=None) -> None:
     synchronize = getattr(accelerator, "synchronize", None)
     if synchronize is not None:
         synchronize()
+
+
+def move_tensors_to_device(
+    batch: Mapping[str, Any],
+    device,
+    non_blocking: bool = False,
+    is_tensor=None,
+) -> dict:
+    """Move tensor values in a collator batch while preserving metadata."""
+    if is_tensor is None:
+        torch_module = _get_torch()
+        is_tensor = torch_module.is_tensor
+    return {
+        key: (
+            value.to(device, non_blocking=non_blocking)
+            if is_tensor(value)
+            else value
+        )
+        for key, value in batch.items()
+    }
+
+
+def unwrap_model(model):
+    """Remove one or more DistributedDataParallel-style wrappers."""
+    seen = set()
+    while hasattr(model, "module") and id(model) not in seen:
+        seen.add(id(model))
+        model = model.module
+    return model

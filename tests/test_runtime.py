@@ -7,8 +7,10 @@ from utils.runtime import (
     empty_device_cache,
     initialize_runtime,
     distributed_settings,
+    move_tensors_to_device,
     select_device_type,
     synchronize_device,
+    unwrap_model,
     validate_quantization,
 )
 
@@ -88,6 +90,21 @@ class FakeTorch:
 
     def manual_seed(self, seed):
         self.manual_seed_calls.append(seed)
+
+
+class FakeTensor:
+    def __init__(self, value):
+        self.value = value
+        self.moves = []
+
+    def to(self, device, non_blocking=False):
+        self.moves.append((str(device), non_blocking))
+        return self
+
+
+class FakeWrapper:
+    def __init__(self, module):
+        self.module = module
 
 
 class DeviceSelectionTests(unittest.TestCase):
@@ -200,6 +217,29 @@ class DeviceOperationTests(unittest.TestCase):
 
         self.assertEqual(fake_torch.npu.empty_cache_calls, 0)
         self.assertEqual(fake_torch.cuda.empty_cache_calls, 0)
+
+    def test_only_tensor_like_batch_values_move_to_device(self):
+        tensor = FakeTensor("input")
+        metadata = [{"task": "counting"}]
+        batch = {"input_ids": tensor, "metadata": metadata}
+
+        moved = move_tensors_to_device(
+            batch,
+            FakeDevice("npu:2"),
+            non_blocking=True,
+            is_tensor=lambda value: isinstance(value, FakeTensor),
+        )
+
+        self.assertIs(moved["input_ids"], tensor)
+        self.assertIs(moved["metadata"], metadata)
+        self.assertEqual(tensor.moves, [("npu:2", True)])
+
+    def test_nested_ddp_wrappers_are_unwrapped_for_checkpoint_saving(self):
+        base_model = object()
+
+        result = unwrap_model(FakeWrapper(FakeWrapper(base_model)))
+
+        self.assertIs(result, base_model)
 
 
 class OfflineEnvironmentTests(unittest.TestCase):
