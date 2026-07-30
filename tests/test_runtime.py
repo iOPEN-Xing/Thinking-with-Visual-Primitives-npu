@@ -4,7 +4,9 @@ from unittest.mock import patch
 
 from utils.runtime import (
     configure_offline_environment,
+    create_distributed_sampler,
     empty_device_cache,
+    finish_runtime,
     initialize_runtime,
     distributed_settings,
     move_tensors_to_device,
@@ -13,6 +15,7 @@ from utils.runtime import (
     synchronize_device,
     unwrap_model,
     validate_quantization,
+    wrap_model,
 )
 
 
@@ -84,6 +87,17 @@ class FakeTorch:
         )()
         self.distributed = FakeDistributed()
         self.manual_seed_calls = []
+        self.nn = type(
+            "NN",
+            (),
+            {
+                "parallel": type(
+                    "Parallel",
+                    (),
+                    {"DistributedDataParallel": FakeDistributedDataParallel},
+                )()
+            },
+        )()
 
     @staticmethod
     def device(spec):
@@ -106,6 +120,18 @@ class FakeTensor:
 class FakeWrapper:
     def __init__(self, module):
         self.module = module
+
+
+class FakeDistributedDataParallel(FakeWrapper):
+    def __init__(self, module, **kwargs):
+        super().__init__(module)
+        self.kwargs = kwargs
+
+
+class FakeDistributedSampler:
+    def __init__(self, dataset, **kwargs):
+        self.dataset = dataset
+        self.kwargs = kwargs
 
 
 class DeviceSelectionTests(unittest.TestCase):
@@ -196,6 +222,65 @@ class DistributedSettingsTests(unittest.TestCase):
         self.assertEqual(runtime.backend, "nccl")
         self.assertTrue(runtime.is_main_process)
         self.assertEqual(fake_torch.distributed.init_calls, [])
+
+    def test_npu_model_is_wrapped_with_local_device_id(self):
+        fake_torch = FakeTorch(npu=True)
+        env = {"RANK": "2", "LOCAL_RANK": "2", "WORLD_SIZE": "8"}
+        runtime = initialize_runtime(
+            "auto",
+            environ=env,
+            torch_module=fake_torch,
+        )
+        model = object()
+
+        wrapped = wrap_model(
+            model,
+            runtime,
+            find_unused_parameters=True,
+            torch_module=fake_torch,
+        )
+
+        self.assertIs(wrapped.module, model)
+        self.assertEqual(wrapped.kwargs["device_ids"], [2])
+        self.assertEqual(wrapped.kwargs["output_device"], 2)
+        self.assertTrue(wrapped.kwargs["find_unused_parameters"])
+
+    def test_distributed_sampler_receives_rank_and_world_size(self):
+        fake_torch = FakeTorch(npu=True)
+        env = {"RANK": "3", "LOCAL_RANK": "3", "WORLD_SIZE": "8"}
+        runtime = initialize_runtime(
+            "auto",
+            environ=env,
+            torch_module=fake_torch,
+        )
+        dataset = [1, 2, 3]
+
+        sampler = create_distributed_sampler(
+            dataset,
+            runtime,
+            shuffle=True,
+            seed=99,
+            sampler_class=FakeDistributedSampler,
+        )
+
+        self.assertIs(sampler.dataset, dataset)
+        self.assertEqual(sampler.kwargs["num_replicas"], 8)
+        self.assertEqual(sampler.kwargs["rank"], 3)
+        self.assertEqual(sampler.kwargs["seed"], 99)
+
+    def test_finish_runtime_barriers_before_destroying_group(self):
+        fake_torch = FakeTorch(npu=True)
+        env = {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "2"}
+        runtime = initialize_runtime(
+            "auto",
+            environ=env,
+            torch_module=fake_torch,
+        )
+
+        finish_runtime(runtime, torch_module=fake_torch)
+
+        self.assertEqual(fake_torch.distributed.barrier_calls, 1)
+        self.assertEqual(fake_torch.distributed.destroy_calls, 1)
 
 
 class DeviceOperationTests(unittest.TestCase):

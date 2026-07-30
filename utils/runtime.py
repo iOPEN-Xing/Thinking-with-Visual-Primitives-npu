@@ -292,3 +292,57 @@ def unwrap_model(model):
         seen.add(id(model))
         model = model.module
     return model
+
+
+def wrap_model(
+    model,
+    runtime: RuntimeContext,
+    find_unused_parameters: bool = False,
+    torch_module=None,
+):
+    """Wrap a model in DDP using the current CUDA/NPU device."""
+    if not runtime.distributed:
+        return model
+    torch_module = _get_torch(torch_module)
+    kwargs = {
+        "broadcast_buffers": False,
+        "find_unused_parameters": find_unused_parameters,
+    }
+    if runtime.device.type in {"npu", "cuda"}:
+        kwargs["device_ids"] = [runtime.device.index]
+        kwargs["output_device"] = runtime.device.index
+    ddp_class = torch_module.nn.parallel.DistributedDataParallel
+    return ddp_class(model, **kwargs)
+
+
+def create_distributed_sampler(
+    dataset,
+    runtime: RuntimeContext,
+    shuffle: bool = True,
+    seed: int = 42,
+    sampler_class=None,
+):
+    """Create a rank-aware sampler, or return ``None`` for one process."""
+    if not runtime.distributed:
+        return None
+    if sampler_class is None:
+        torch_module = _get_torch()
+        sampler_class = torch_module.utils.data.DistributedSampler
+    return sampler_class(
+        dataset,
+        num_replicas=runtime.world_size,
+        rank=runtime.rank,
+        shuffle=shuffle,
+        seed=seed,
+    )
+
+
+def finish_runtime(runtime: RuntimeContext, torch_module=None) -> None:
+    """Synchronize workers and release the process group."""
+    if not runtime.distributed:
+        return
+    torch_module = _get_torch(torch_module)
+    dist = torch_module.distributed
+    if dist.is_available() and dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
