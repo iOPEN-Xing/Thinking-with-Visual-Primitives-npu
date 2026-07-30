@@ -25,13 +25,24 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from model import VisualPrimitiveVLM
 from transformers import AutoProcessor
+from utils.runtime import (
+    configure_offline_environment,
+    initialize_runtime,
+    unwrap_model,
+    validate_quantization,
+)
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_path", type=str, default="outputs/opd/final")
     parser.add_argument("--load_in_4bit", action="store_true", default=False)
-    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument(
+        "--allow_online",
+        action="store_true",
+        help="Allow Hugging Face network access (disabled by default)",
+    )
     parser.add_argument("--share", action="store_true", default=False)
     parser.add_argument("--port", type=int, default=7860)
     return parser.parse_args()
@@ -110,17 +121,30 @@ def draw_visual_primitives(image, boxes, labels, points):
     return img
 
 
-def load_model(model_path, load_in_4bit, device):
+def load_model(
+    model_path,
+    load_in_4bit,
+    device,
+    local_files_only=True,
+):
     print(f"Loading model from: {model_path}")
     model = VisualPrimitiveVLM.from_pretrained(
         model_path,
-        device_map=device,
+        device_map=str(device) if load_in_4bit else None,
         load_in_4bit=load_in_4bit,
+        local_files_only=local_files_only,
+        gradient_checkpointing=False,
     )
+    if not load_in_4bit:
+        model.to(device)
     model.eval()
     tokenizer = model.tokenizer
     processor_path = getattr(model, "base_model_path", "Qwen/Qwen2-VL-2B-Instruct")
-    processor = AutoProcessor.from_pretrained(processor_path, trust_remote_code=True)
+    processor = AutoProcessor.from_pretrained(
+        processor_path,
+        trust_remote_code=True,
+        local_files_only=local_files_only,
+    )
     print("Model loaded.")
     return model, tokenizer, processor
 
@@ -141,7 +165,11 @@ def predict(image, prompt, max_tokens, do_sample, temperature):
     ]
     text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
-    inputs = {k: v.to(model.vlm.device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+    inputs = {
+        k: v.to(model.device)
+        for k, v in inputs.items()
+        if isinstance(v, torch.Tensor)
+    }
 
     gen_kwargs = dict(
         max_new_tokens=int(max_tokens),
@@ -154,7 +182,7 @@ def predict(image, prompt, max_tokens, do_sample, temperature):
         gen_kwargs.update(do_sample=False)
 
     with torch.no_grad():
-        output_ids = model.vlm.generate(**inputs, **gen_kwargs)
+        output_ids = unwrap_model(model.vlm).generate(**inputs, **gen_kwargs)
 
     new_tokens = output_ids[:, inputs["input_ids"].shape[1]:]
     response = tokenizer.batch_decode(new_tokens, skip_special_tokens=False)[0]
@@ -198,9 +226,18 @@ EXAMPLE_PROMPTS = [
 
 if __name__ == "__main__":
     args = parse_args()
+    local_files_only = not args.allow_online
+    configure_offline_environment(local_files_only)
+    runtime = initialize_runtime(args.device)
+    validate_quantization(runtime.device, args.load_in_4bit, False)
+    if local_files_only and args.share:
+        raise ValueError("--share requires network access; add --allow_online")
 
     model, tokenizer, processor = load_model(
-        args.model_path, args.load_in_4bit, args.device
+        args.model_path,
+        args.load_in_4bit,
+        runtime.device,
+        local_files_only,
     )
 
     with gr.Blocks(title="Thinking with Visual Primitives", theme=gr.themes.Soft()) as demo:

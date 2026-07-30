@@ -28,6 +28,13 @@ from data.datasets_sft import JSONLSFTDataset, MixedSFTDataset
 from data.collators import ConversationCollator
 from data.transforms import ImageTransform
 from rl.reward_models import build_reward_models
+from utils.runtime import (
+    configure_offline_environment,
+    finish_runtime,
+    initialize_runtime,
+    move_tensors_to_device,
+    validate_quantization,
+)
 
 
 def parse_args():
@@ -39,12 +46,31 @@ def parse_args():
     parser.add_argument("--num_rollouts", type=int, default=4)
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--max_new_tokens", type=int, default=512)
-    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--load_in_4bit", action="store_true")
+    parser.add_argument(
+        "--allow_online",
+        action="store_true",
+        help="Allow Hugging Face network access (disabled by default)",
+    )
     return parser.parse_args()
 
 
-def load_expert_model(path: str, device: str):
-    model = VisualPrimitiveVLM.from_pretrained(path, device_map=device)
+def load_expert_model(
+    path: str,
+    device,
+    load_in_4bit: bool,
+    local_files_only: bool,
+):
+    model = VisualPrimitiveVLM.from_pretrained(
+        path,
+        device_map=str(device) if load_in_4bit else None,
+        load_in_4bit=load_in_4bit,
+        local_files_only=local_files_only,
+        gradient_checkpointing=False,
+    )
+    if not load_in_4bit:
+        model.to(device)
     model.eval()
     return model
 
@@ -53,11 +79,11 @@ def generate_rollouts(model, dataloader, num_rollouts: int, max_new_tokens: int)
     """Generate rollouts for all samples in dataloader."""
     all_results = []
     for batch in tqdm(dataloader, desc="Generating rollouts"):
-        input_ids = batch["input_ids"].to(model.vlm.device)
-        attention_mask = batch["attention_mask"].to(model.vlm.device)
+        input_ids = batch["input_ids"].to(model.device)
+        attention_mask = batch["attention_mask"].to(model.device)
         pixel_values = batch.get("pixel_values")
         if pixel_values is not None:
-            pixel_values = pixel_values.to(model.vlm.device)
+            pixel_values = pixel_values.to(model.device)
 
         batch_size = input_ids.shape[0]
         for _ in range(num_rollouts):
@@ -99,11 +125,25 @@ def categorize_difficulty(rewards: List[float], num_rollouts: int) -> str:
 
 def main():
     args = parse_args()
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    local_files_only = not args.allow_online
+    configure_offline_environment(local_files_only)
+    runtime = initialize_runtime(args.device)
+    device = runtime.device
+    validate_quantization(device, args.load_in_4bit, False)
 
     # Load experts
-    expert_box = load_expert_model(args.expert_box, args.device)
-    expert_point = load_expert_model(args.expert_point, args.device)
+    expert_box = load_expert_model(
+        args.expert_box,
+        device,
+        args.load_in_4bit,
+        local_files_only,
+    )
+    expert_point = load_expert_model(
+        args.expert_point,
+        device,
+        args.load_in_4bit,
+        local_files_only,
+    )
 
     # Build data pool (all SFT data)
     ds_tasks = []
@@ -115,6 +155,7 @@ def main():
 
     if not ds_tasks:
         print("No data pool found.")
+        finish_runtime(runtime)
         return
 
     dataset = MixedSFTDataset(ds_tasks, weights=[1.0] * len(ds_tasks), total_samples=5000)
@@ -122,6 +163,8 @@ def main():
         tokenizer=expert_box.tokenizer,
         image_transform=ImageTransform(448),
         max_length=2048,
+        local_files_only=local_files_only,
+        require_processor=True,
     )
     dataloader = DataLoader(dataset, batch_size=args.batch_size, collate_fn=collator)
 
@@ -136,6 +179,7 @@ def main():
     all_records = []  # list of dicts with rollout info
     sample_idx = 0
     for batch in tqdm(dataloader, desc="RFT generation"):
+        batch = move_tensors_to_device(batch, device)
         metadata_list = batch.get("metadata", [{}] * args.batch_size)
         batch_size = batch["input_ids"].shape[0]
 
@@ -144,8 +188,8 @@ def main():
             for rollout_idx in range(args.num_rollouts):
                 texts = expert.generate(
                     pixel_values=batch.get("pixel_values"),
-                    input_ids=batch["input_ids"].to(device),
-                    attention_mask=batch["attention_mask"].to(device),
+                    input_ids=batch["input_ids"],
+                    attention_mask=batch["attention_mask"],
                     max_new_tokens=args.max_new_tokens,
                     do_sample=True,
                     temperature=0.9,
@@ -209,6 +253,7 @@ def main():
             writer.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     print(f"RFT data saved to {output_path}")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":

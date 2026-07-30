@@ -207,7 +207,12 @@ class VisualPrimitiveVLM(nn.Module):
 
     @property
     def config(self):
-        return self.vlm.config
+        return unwrap_model(self.vlm).config
+
+    @property
+    def device(self):
+        """Return the device holding the underlying model parameters."""
+        return next(unwrap_model(self.vlm).parameters()).device
 
     def forward(
         self,
@@ -245,7 +250,7 @@ class VisualPrimitiveVLM(nn.Module):
         **kwargs,
     ) -> List[str]:
         """Generate text responses (including visual primitives)."""
-        outputs = self.vlm.generate(
+        outputs = unwrap_model(self.vlm).generate(
             pixel_values=pixel_values,
             input_ids=input_ids,
             attention_mask=attention_mask,

@@ -27,6 +27,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from model import VisualPrimitiveVLM
+from utils.runtime import (
+    configure_offline_environment,
+    finish_runtime,
+    initialize_runtime,
+    validate_quantization,
+)
 
 
 def parse_args():
@@ -40,7 +46,12 @@ def parse_args():
     parser.add_argument("--max_samples", type=int, default=5)
     parser.add_argument("--max_new_tokens", type=int, default=512)
     parser.add_argument("--load_in_4bit", action="store_true", help="Load model in 4-bit quantization")
-    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument(
+        "--allow_online",
+        action="store_true",
+        help="Allow Hugging Face network access (disabled by default)",
+    )
     return parser.parse_args()
 
 
@@ -61,7 +72,14 @@ def build_conversation(image_path: str, prompt: str):
     ]
 
 
-def single_inference(model, tokenizer, image_path: str, prompt: str, max_new_tokens: int = 512):
+def single_inference(
+    model,
+    tokenizer,
+    image_path: str,
+    prompt: str,
+    max_new_tokens: int = 512,
+    local_files_only: bool = True,
+):
     """Run single-sample inference."""
     conv = build_conversation(image_path, prompt)
     text = tokenizer.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
@@ -70,25 +88,32 @@ def single_inference(model, tokenizer, image_path: str, prompt: str, max_new_tok
     # For adapter directories, load processor from base model path
     processor_path = getattr(model, "base_model_path", tokenizer.name_or_path)
     try:
-        processor = AutoProcessor.from_pretrained(processor_path, trust_remote_code=True)
-    except Exception:
-        processor = None
+        processor = AutoProcessor.from_pretrained(
+            processor_path,
+            trust_remote_code=True,
+            local_files_only=local_files_only,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unable to load processor from '{processor_path}'. Copy the complete "
+            "base-model snapshot to the offline server."
+        ) from exc
 
-    if processor is not None:
-        image = Image.open(image_path).convert("RGB")
-        inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
-    else:
-        from data.transforms import ImageTransform
-        transform = ImageTransform(image_size=224)
-        image = Image.open(image_path).convert("RGB")
-        pixel_values = transform(image).unsqueeze(0)
-        encoded = tokenizer(text, return_tensors="pt", padding=True, truncation=True, max_length=512)
-        inputs = {**encoded, "pixel_values": pixel_values}
-
-    inputs = {k: v.to(model.vlm.device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+    image = Image.open(image_path).convert("RGB")
+    inputs = processor(
+        text=[text],
+        images=[image],
+        return_tensors="pt",
+        padding=True,
+    )
+    inputs = {
+        k: v.to(model.device)
+        for k, v in inputs.items()
+        if isinstance(v, torch.Tensor)
+    }
 
     with torch.no_grad():
-        output_ids = model.vlm.generate(
+        responses = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
             do_sample=True,
@@ -98,13 +123,18 @@ def single_inference(model, tokenizer, image_path: str, prompt: str, max_new_tok
             eos_token_id=tokenizer.eos_token_id,
         )
 
-    # Decode only new tokens
-    new_tokens = output_ids[:, inputs["input_ids"].shape[1]:]
-    response = tokenizer.batch_decode(new_tokens, skip_special_tokens=False)[0]
-    return response
+    return responses[0]
 
 
-def batch_inference(model, tokenizer, jsonl_path: str, image_root: Path, max_samples: int = 5, max_new_tokens: int = 512):
+def batch_inference(
+    model,
+    tokenizer,
+    jsonl_path: str,
+    image_root: Path,
+    max_samples: int = 5,
+    max_new_tokens: int = 512,
+    local_files_only: bool = True,
+):
     """Run batch inference on a JSONL file."""
     samples = []
     with open(jsonl_path, "r", encoding="utf-8") as f:
@@ -126,7 +156,14 @@ def batch_inference(model, tokenizer, jsonl_path: str, image_root: Path, max_sam
         print(f"\n{'='*60}")
         print(f"Image: {img_path}")
         print(f"Question: {question}")
-        response = single_inference(model, tokenizer, str(img_path), question, max_new_tokens)
+        response = single_inference(
+            model,
+            tokenizer,
+            str(img_path),
+            question,
+            max_new_tokens,
+            local_files_only,
+        )
         print(f"Response: {response}")
         results.append({
             "image": str(img_path),
@@ -139,14 +176,22 @@ def batch_inference(model, tokenizer, jsonl_path: str, image_root: Path, max_sam
 
 def main():
     args = parse_args()
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    local_files_only = not args.allow_online
+    configure_offline_environment(local_files_only)
+    runtime = initialize_runtime(args.device)
+    device = runtime.device
+    validate_quantization(device, args.load_in_4bit, False)
 
     print(f"Loading model from: {args.model_path}")
     model = VisualPrimitiveVLM.from_pretrained(
         args.model_path,
-        device_map=str(device),
+        device_map=str(device) if args.load_in_4bit else None,
         load_in_4bit=args.load_in_4bit,
+        local_files_only=local_files_only,
+        gradient_checkpointing=False,
     )
+    if not args.load_in_4bit:
+        model.to(device)
     model.eval()
     tokenizer = model.tokenizer
     print("Model loaded.")
@@ -155,7 +200,9 @@ def main():
         image_root = Path(args.image_root) if args.image_root else Path(args.jsonl).parent
         results = batch_inference(
             model, tokenizer, args.jsonl, image_root,
-            max_samples=args.max_samples, max_new_tokens=args.max_new_tokens
+            max_samples=args.max_samples,
+            max_new_tokens=args.max_new_tokens,
+            local_files_only=local_files_only,
         )
         out_path = Path(args.model_path) / "inference_results.json"
         with open(out_path, "w", encoding="utf-8") as f:
@@ -165,13 +212,21 @@ def main():
     elif args.image:
         print(f"\nImage: {args.image}")
         print(f"Prompt: {args.prompt}")
-        response = single_inference(model, tokenizer, args.image, args.prompt, args.max_new_tokens)
+        response = single_inference(
+            model,
+            tokenizer,
+            args.image,
+            args.prompt,
+            args.max_new_tokens,
+            local_files_only,
+        )
         print(f"\n{'='*60}")
         print(f"Model Response:\n{response}")
         print(f"{'='*60}")
 
     else:
         print("Please provide --image or --jsonl")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":

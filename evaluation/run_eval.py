@@ -28,6 +28,12 @@ from data.datasets_sft import JSONLSFTDataset
 from data.collators import ConversationCollator
 from data.transforms import ImageTransform
 from evaluation import metrics
+from utils.runtime import (
+    configure_offline_environment,
+    finish_runtime,
+    initialize_runtime,
+    validate_quantization,
+)
 
 
 def parse_args():
@@ -40,7 +46,13 @@ def parse_args():
     parser.add_argument("--output", type=str, default="eval_results.json")
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--max_new_tokens", type=int, default=512)
-    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--load_in_4bit", action="store_true")
+    parser.add_argument(
+        "--allow_online",
+        action="store_true",
+        help="Allow Hugging Face network access (disabled by default)",
+    )
     return parser.parse_args()
 
 
@@ -163,9 +175,21 @@ def evaluate_path(model, dataloader, device) -> Dict:
 
 def main():
     args = parse_args()
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    local_files_only = not args.allow_online
+    configure_offline_environment(local_files_only)
+    runtime = initialize_runtime(args.device)
+    device = runtime.device
+    validate_quantization(device, args.load_in_4bit, False)
 
-    model = VisualPrimitiveVLM.from_pretrained(args.model_path, device_map=str(device))
+    model = VisualPrimitiveVLM.from_pretrained(
+        args.model_path,
+        device_map=str(device) if args.load_in_4bit else None,
+        load_in_4bit=args.load_in_4bit,
+        local_files_only=local_files_only,
+        gradient_checkpointing=False,
+    )
+    if not args.load_in_4bit:
+        model.to(device)
     model.eval()
     tokenizer = model.tokenizer
 
@@ -179,6 +203,8 @@ def main():
         tokenizer=tokenizer,
         image_transform=ImageTransform(448),
         max_length=2048,
+        local_files_only=local_files_only,
+        require_processor=True,
     )
     dataloader = DataLoader(
         dataset,
@@ -205,6 +231,7 @@ def main():
     with open(args.output, "w") as f:
         json.dump(results, f, indent=2)
     print(f"Results saved to {args.output}")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":
