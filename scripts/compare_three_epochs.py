@@ -26,31 +26,33 @@ from model import VisualPrimitiveVLM
 from model.special_tokens import parse_box_token
 from utils.visualization import draw_boxes
 from utils.coco_categories import COCO_CATS
+from utils.inference import (
+    load_inference_model,
+    load_inference_processor,
+    release_inference_model,
+)
+from utils.runtime import (
+    configure_offline_environment,
+    device_memory_allocated,
+    finish_runtime,
+    initialize_runtime,
+)
 
 
-def load_model(model_path: str, device: str = "cuda"):
+def load_model(model_path: str, device, local_files_only: bool = True):
     print(f"\n[LOAD] {model_path}")
-    model = VisualPrimitiveVLM.from_pretrained(
+    return load_inference_model(
         model_path,
-        device_map=device,
-        load_in_4bit=False,
-        freeze_vision_tower=True,
+        device,
+        local_files_only=local_files_only,
     )
-    model.eval()
-    return model
 
 
-def unload_model(model):
-    import gc
-    # Move model to CPU first to free GPU memory
-    if hasattr(model, 'vlm'):
-        model.vlm = model.vlm.cpu()
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.synchronize()
+def unload_model(model, device):
+    release_inference_model(model, device)
     print("[UNLOAD] Model freed")
-    print(f"  GPU memory: {torch.cuda.memory_allocated()/1024**3:.2f}GB")
+    allocated_gib = device_memory_allocated(device) / 1024**3
+    print(f"  {device.type.upper()} memory allocated: {allocated_gib:.2f} GiB")
 
 
 def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 256) -> str:
@@ -64,25 +66,17 @@ def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 256
     ]
     text = tokenizer.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
 
-    from transformers import AutoProcessor
-    processor_path = getattr(model, "base_model_path", tokenizer.name_or_path)
-    try:
-        processor = AutoProcessor.from_pretrained(processor_path, trust_remote_code=True)
-    except Exception:
-        processor = None
-
-    if processor is not None:
-        image = Image.open(image_path).convert("RGB")
-        inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
-    else:
-        from data.transforms import ImageTransform
-        transform = ImageTransform(image_size=224)
-        image = Image.open(image_path).convert("RGB")
-        pixel_values = transform(image).unsqueeze(0)
-        encoded = tokenizer(text, return_tensors="pt", padding=True, truncation=True, max_length=512)
-        inputs = {**encoded, "pixel_values": pixel_values}
-
-    inputs = {k: v.to(model.vlm.device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+    processor = load_inference_processor(
+        model,
+        local_files_only=model.local_files_only,
+    )
+    image = Image.open(image_path).convert("RGB")
+    inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
+    inputs = {
+        k: v.to(model.device)
+        for k, v in inputs.items()
+        if isinstance(v, torch.Tensor)
+    }
 
     with torch.no_grad():
         output_ids = model.vlm.generate(
@@ -189,7 +183,12 @@ def main():
     parser.add_argument("--num_samples", type=int, default=5)
     parser.add_argument("--output_dir", type=str, default="outputs/three_epoch_comparison")
     parser.add_argument("--max_new_tokens", type=int, default=256)
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--allow_online", action="store_true")
     args = parser.parse_args()
+    local_files_only = not args.allow_online
+    configure_offline_environment(local_files_only)
+    runtime = initialize_runtime(args.device)
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -210,14 +209,18 @@ def main():
     # Run each epoch sequentially
     all_results = {}
     for name, path in epochs.items():
-        model = load_model(path)
+        model = load_model(
+            path,
+            runtime.device,
+            local_files_only=local_files_only,
+        )
         results = []
         for s in tqdm(samples, desc=f"Running {name}"):
             resp = run_inference(model, s["image_path"], s["prompt"], args.max_new_tokens)
             boxes = parse_box_token(resp)
             results.append({"response": resp, "boxes": boxes})
         all_results[name] = results
-        unload_model(model)
+        unload_model(model, runtime.device)
 
     # Print comparison table
     print("\n" + "=" * 70)
@@ -287,6 +290,7 @@ def main():
 
     print(f"\nResults saved to: {out_dir}")
     print("Done.")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":

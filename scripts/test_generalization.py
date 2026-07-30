@@ -3,6 +3,7 @@
 Test generalization on arbitrary images (test1.jpg, test2.jpg).
 """
 import sys
+import argparse
 from pathlib import Path
 import torch
 from PIL import Image, ImageDraw, ImageFont
@@ -13,15 +14,25 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from model import VisualPrimitiveVLM
 from model.special_tokens import parse_box_token, denormalize_coordinate
+from utils.inference import (
+    load_inference_model,
+    load_inference_processor,
+    release_inference_model,
+)
+from utils.runtime import (
+    configure_offline_environment,
+    finish_runtime,
+    initialize_runtime,
+)
 
 
-def load_model(model_path: str, device: str = "cuda"):
+def load_model(model_path: str, device, local_files_only: bool = True):
     print(f"[LOAD] {model_path}")
-    model = VisualPrimitiveVLM.from_pretrained(
-        model_path, device_map=device, load_in_4bit=False, freeze_vision_tower=True
+    return load_inference_model(
+        model_path,
+        device,
+        local_files_only=local_files_only,
     )
-    model.eval()
-    return model
 
 
 def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 256) -> str:
@@ -35,15 +46,21 @@ def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 256
     ]
     text = tokenizer.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
 
-    processor_path = getattr(model, "base_model_path", tokenizer.name_or_path)
-    processor = AutoProcessor.from_pretrained(processor_path, trust_remote_code=True)
+    processor = load_inference_processor(
+        model,
+        local_files_only=model.local_files_only,
+    )
 
     image = Image.open(image_path).convert("RGB")
     orig_w, orig_h = image.size
     # Pre-resize to 336x336 (same as training/eval)
     image_resized = image.resize((336, 336), Image.LANCZOS)
     inputs = processor(text=[text], images=[image_resized], return_tensors="pt", padding=True)
-    inputs = {k: v.to(model.vlm.device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+    inputs = {
+        k: v.to(model.device)
+        for k, v in inputs.items()
+        if isinstance(v, torch.Tensor)
+    }
 
     with torch.no_grad():
         output_ids = model.vlm.generate(
@@ -86,8 +103,20 @@ def visualize_boxes(image_path, boxes_norm, save_path, labels=None):
 
 
 def main():
-    model_path = "outputs/sft_box/final"
-    model = load_model(model_path)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model_path", default="outputs/sft_box/final")
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--allow_online", action="store_true")
+    args = parser.parse_args()
+    local_files_only = not args.allow_online
+    configure_offline_environment(local_files_only)
+    runtime = initialize_runtime(args.device)
+
+    model = load_model(
+        args.model_path,
+        runtime.device,
+        local_files_only=local_files_only,
+    )
 
     tests = [
         {
@@ -148,9 +177,10 @@ def main():
         visualize_boxes(img_path, all_boxes, vis_path, all_labels)
 
     # Cleanup
+    release_inference_model(model, runtime.device)
     del model
-    torch.cuda.empty_cache()
     print(f"\nDone. Visualizations saved to {out_dir}/")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ Compare model outputs across training stages on the same image.
 import os
 import sys
 import re
+import argparse
 from pathlib import Path
 
 import torch
@@ -14,6 +15,16 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from model import VisualPrimitiveVLM
 from utils.visualization import draw_boxes, visualize_primitive_output
+from utils.inference import (
+    load_inference_model,
+    load_inference_processor,
+    release_inference_model,
+)
+from utils.runtime import (
+    configure_offline_environment,
+    finish_runtime,
+    initialize_runtime,
+)
 
 
 def parse_response(text: str):
@@ -41,18 +52,24 @@ def parse_response(text: str):
     return boxes, labels, text
 
 
-def run_inference(model_path: str, image_path: str, prompt: str, device="cuda"):
-    model = VisualPrimitiveVLM.from_pretrained(
+def run_inference(
+    model_path: str,
+    image_path: str,
+    prompt: str,
+    device,
+    local_files_only: bool = True,
+):
+    model = load_inference_model(
         model_path,
-        device_map=device,
-        load_in_4bit=False,
+        device,
+        local_files_only=local_files_only,
     )
-    model.eval()
     tokenizer = model.tokenizer
     
-    from transformers import AutoProcessor
-    processor_path = getattr(model, "base_model_path", tokenizer.name_or_path)
-    processor = AutoProcessor.from_pretrained(processor_path, trust_remote_code=True)
+    processor = load_inference_processor(
+        model,
+        local_files_only=local_files_only,
+    )
     
     image = Image.open(image_path).convert("RGB")
     
@@ -65,7 +82,11 @@ def run_inference(model_path: str, image_path: str, prompt: str, device="cuda"):
     ]
     text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
-    inputs = {k: v.to(model.vlm.device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+    inputs = {
+        k: v.to(model.device)
+        for k, v in inputs.items()
+        if isinstance(v, torch.Tensor)
+    }
     
     with torch.no_grad():
         output_ids = model.vlm.generate(
@@ -78,13 +99,21 @@ def run_inference(model_path: str, image_path: str, prompt: str, device="cuda"):
     
     new_tokens = output_ids[:, inputs["input_ids"].shape[1]:]
     response = tokenizer.batch_decode(new_tokens, skip_special_tokens=False)[0]
+    release_inference_model(model, device)
     return response
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--allow_online", action="store_true")
+    args = parser.parse_args()
+    local_files_only = not args.allow_online
+    configure_offline_environment(local_files_only)
+    runtime = initialize_runtime(args.device)
+
     image_path = "test_image.jpg"
     prompt = "Locate the three men wearing green vests in the image."
-    device = "cuda" if torch.cuda.is_available() else "cpu"
     
     stages = [
         ("Pretrain", "outputs/pretrain/final", "orange"),
@@ -97,7 +126,13 @@ def main():
     for name, path, color in stages:
         print(f"\n>>> Running {name} ...")
         try:
-            response = run_inference(path, image_path, prompt, device)
+            response = run_inference(
+                path,
+                image_path,
+                prompt,
+                runtime.device,
+                local_files_only=local_files_only,
+            )
             boxes, labels, raw = parse_response(response)
             print(f"    Response: {raw[:200]}...")
             print(f"    Boxes: {boxes}, Labels: {labels}")
@@ -105,9 +140,6 @@ def main():
         except Exception as e:
             print(f"    ERROR: {e}")
             results.append((name, [], [], color, f"ERROR: {e}"))
-        # Clear GPU cache between models
-        torch.cuda.empty_cache()
-    
     # Build comparison image: 2x2 grid
     base_img = Image.open(image_path).convert("RGB")
     W, H = base_img.size
@@ -150,6 +182,7 @@ def main():
         draw.text((5, 5), f"{name}: {len(boxes)} box(es)", fill=color, font=font)
         img.save(f"stage_{name.lower().replace(' ', '_')}.jpg", quality=95)
     print("Individual images saved.")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":

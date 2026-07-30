@@ -3,6 +3,7 @@
 Compare all epochs on generalization images side-by-side.
 """
 import sys
+import argparse
 from pathlib import Path
 import torch
 from PIL import Image, ImageDraw, ImageFont
@@ -13,14 +14,24 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from model import VisualPrimitiveVLM
 from model.special_tokens import parse_box_token, denormalize_coordinate
+from utils.inference import (
+    load_inference_model,
+    load_inference_processor,
+    release_inference_model,
+)
+from utils.runtime import (
+    configure_offline_environment,
+    finish_runtime,
+    initialize_runtime,
+)
 
 
-def load_model(model_path: str, device: str = "cuda"):
-    model = VisualPrimitiveVLM.from_pretrained(
-        model_path, device_map=device, load_in_4bit=False, freeze_vision_tower=True
+def load_model(model_path: str, device, local_files_only: bool = True):
+    return load_inference_model(
+        model_path,
+        device,
+        local_files_only=local_files_only,
     )
-    model.eval()
-    return model
 
 
 def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 256) -> str:
@@ -33,13 +44,19 @@ def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 256
         ]},
     ]
     text = tokenizer.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
-    processor_path = getattr(model, "base_model_path", tokenizer.name_or_path)
-    processor = AutoProcessor.from_pretrained(processor_path, trust_remote_code=True)
+    processor = load_inference_processor(
+        model,
+        local_files_only=model.local_files_only,
+    )
     image = Image.open(image_path).convert("RGB")
     orig_w, orig_h = image.size
     image_resized = image.resize((336, 336), Image.LANCZOS)
     inputs = processor(text=[text], images=[image_resized], return_tensors="pt", padding=True)
-    inputs = {k: v.to(model.vlm.device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+    inputs = {
+        k: v.to(model.device)
+        for k, v in inputs.items()
+        if isinstance(v, torch.Tensor)
+    }
     with torch.no_grad():
         output_ids = model.vlm.generate(
             **inputs, max_new_tokens=max_new_tokens,
@@ -50,7 +67,6 @@ def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 256
     new_tokens = output_ids[:, inputs["input_ids"].shape[1]:]
     resp = tokenizer.batch_decode(new_tokens, skip_special_tokens=False)[0].strip()
     del inputs, output_ids
-    torch.cuda.empty_cache()
     return resp, orig_w, orig_h
 
 
@@ -75,6 +91,14 @@ def draw_boxes(image_path, boxes_norm, labels, colors):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--allow_online", action="store_true")
+    args = parser.parse_args()
+    local_files_only = not args.allow_online
+    configure_offline_environment(local_files_only)
+    runtime = initialize_runtime(args.device)
+
     epochs = ["epoch_0", "epoch_1", "epoch_2", "epoch_3", "epoch_4", "final"]
     queries_test1 = [
         ("Locate the car in the image.", "car"),
@@ -96,7 +120,11 @@ def main():
         print(f"\n{'='*60}")
         print(f"Loading {model_path}")
         print(f"{'='*60}")
-        model = load_model(model_path)
+        model = load_model(
+            model_path,
+            runtime.device,
+            local_files_only=local_files_only,
+        )
 
         for img_path, queries in [("test1.jpg", queries_test1), ("test2.jpg", queries_test2)]:
             all_boxes = []
@@ -120,10 +148,11 @@ def main():
             vis = draw_boxes(img_path, all_boxes, all_labels, colors)
             vis.save(out_dir / f"{Path(img_path).stem}_{epoch}.jpg")
 
+        release_inference_model(model, runtime.device)
         del model
-        torch.cuda.empty_cache()
 
     print(f"\nDone. Comparison images saved to {out_dir}/")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":

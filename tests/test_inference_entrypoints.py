@@ -9,6 +9,15 @@ CORE_INFERENCE_ENTRYPOINTS = [
     "unified/generate_rft_data.py",
     "app.py",
 ]
+AUXILIARY_INFERENCE_ENTRYPOINTS = [
+    "scripts/eval_tiered.py",
+    "scripts/compare_epoch_progress.py",
+    "scripts/compare_epochs_generalization.py",
+    "scripts/compare_models.py",
+    "scripts/compare_three_epochs.py",
+    "scripts/test_generalization.py",
+    "scripts/test_grounding.py",
+]
 
 
 class InferenceEntrypointContractTests(unittest.TestCase):
@@ -44,6 +53,17 @@ class InferenceEntrypointContractTests(unittest.TestCase):
         source = (PROJECT_ROOT / "model/vl_model.py").read_text(encoding="utf-8")
 
         self.assertIn("unwrap_model(self.vlm).generate(", source)
+
+
+class AuxiliaryInferenceEntrypointContractTests(unittest.TestCase):
+    def test_auxiliary_scripts_are_backend_neutral(self):
+        for relative_path in AUXILIARY_INFERENCE_ENTRYPOINTS:
+            source = (PROJECT_ROOT / relative_path).read_text(encoding="utf-8")
+            with self.subTest(path=relative_path):
+                self.assertNotIn("torch.cuda.", source)
+                self.assertNotIn("model.vlm.device", source)
+                self.assertNotIn('device: str = "cuda"', source)
+                self.assertIn("local_files_only=", source)
 
 
 if __name__ == "__main__":

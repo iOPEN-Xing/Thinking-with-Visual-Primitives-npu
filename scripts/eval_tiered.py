@@ -29,27 +29,31 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from model import VisualPrimitiveVLM
 from model.special_tokens import parse_box_token
 from utils.coco_categories import COCO_CATS
+from utils.inference import (
+    load_inference_model,
+    load_inference_processor,
+    release_inference_model,
+)
+from utils.runtime import (
+    configure_offline_environment,
+    finish_runtime,
+    initialize_runtime,
+)
 
 random.seed(42)
 
 
-def load_model(model_path: str, device: str = "cuda"):
+def load_model(model_path: str, device, local_files_only: bool = True):
     print(f"[LOAD] {model_path}")
-    model = VisualPrimitiveVLM.from_pretrained(
-        model_path, device_map=device, load_in_4bit=False, freeze_vision_tower=True
+    return load_inference_model(
+        model_path,
+        device,
+        local_files_only=local_files_only,
     )
-    model.eval()
-    return model
 
 
-def unload_model(model):
-    import gc
-    if hasattr(model, 'vlm'):
-        model.vlm = model.vlm.cpu()
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.synchronize()
+def unload_model(model, device):
+    release_inference_model(model, device)
 
 
 def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 128) -> str:
@@ -63,27 +67,19 @@ def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 128
     ]
     text = tokenizer.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
 
-    from transformers import AutoProcessor
-    processor_path = getattr(model, "base_model_path", tokenizer.name_or_path)
-    try:
-        processor = AutoProcessor.from_pretrained(processor_path, trust_remote_code=True)
-    except Exception:
-        processor = None
-
-    if processor is not None:
-        image = Image.open(image_path).convert("RGB")
-        # Pre-resize to control visual token count (same as training collator)
-        image = image.resize((336, 336), Image.LANCZOS)
-        inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
-    else:
-        from data.transforms import ImageTransform
-        transform = ImageTransform(image_size=224)
-        image = Image.open(image_path).convert("RGB")
-        pixel_values = transform(image).unsqueeze(0)
-        encoded = tokenizer(text, return_tensors="pt", padding=True, truncation=True, max_length=512)
-        inputs = {**encoded, "pixel_values": pixel_values}
-
-    inputs = {k: v.to(model.vlm.device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+    processor = load_inference_processor(
+        model,
+        local_files_only=model.local_files_only,
+    )
+    image = Image.open(image_path).convert("RGB")
+    # Pre-resize to control visual token count (same as training collator)
+    image = image.resize((336, 336), Image.LANCZOS)
+    inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
+    inputs = {
+        k: v.to(model.device)
+        for k, v in inputs.items()
+        if isinstance(v, torch.Tensor)
+    }
 
     with torch.no_grad():
         output_ids = model.vlm.generate(
@@ -129,7 +125,12 @@ def main():
     parser.add_argument("--num_per_tier", type=int, default=10)
     parser.add_argument("--output_dir", type=str, default="outputs/tiered_eval")
     parser.add_argument("--max_new_tokens", type=int, default=128)
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--allow_online", action="store_true")
     args = parser.parse_args()
+    local_files_only = not args.allow_online
+    configure_offline_environment(local_files_only)
+    runtime = initialize_runtime(args.device)
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -213,7 +214,11 @@ def main():
     print(f"  Negative: {sum(1 for s in test_samples if s['tier']=='negative')}")
 
     # Run inference
-    model = load_model(args.model_path)
+    model = load_model(
+        args.model_path,
+        runtime.device,
+        local_files_only=local_files_only,
+    )
     results = []
     for s in tqdm(test_samples, desc="Evaluating"):
         prompt = f"Locate the {s['category']} in the image."
@@ -232,7 +237,7 @@ def main():
             "iou": iou,
             "has_primitive": has_primitive,
         })
-    unload_model(model)
+    unload_model(model, runtime.device)
 
     # Compute tier stats
     tier_stats = defaultdict(lambda: {"count": 0, "iou_sum": 0.0, "has_box": 0, "has_prim": 0,
@@ -281,6 +286,7 @@ def main():
     with open(out_dir / "tiered_results.json", "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
     print(f"\nResults saved to: {out_dir / 'tiered_results.json'}")
+    finish_runtime(runtime)
 
 
 if __name__ == "__main__":

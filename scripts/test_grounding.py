@@ -69,6 +69,17 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from model import VisualPrimitiveVLM
 from model.special_tokens import parse_box_token, BOX_START, BOX_END
 from utils.visualization import draw_boxes
+from utils.inference import (
+    load_inference_model,
+    load_inference_processor,
+    release_inference_model,
+)
+from utils.runtime import (
+    configure_offline_environment,
+    finish_runtime,
+    initialize_runtime,
+    validate_quantization,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -124,17 +135,20 @@ class GroundingResult:
 # ---------------------------------------------------------------------------
 # Model loading
 # ---------------------------------------------------------------------------
-def load_model(model_path: str, device: str = "cuda", load_in_4bit: bool = False):
+def load_model(
+    model_path: str,
+    device,
+    load_in_4bit: bool = False,
+    local_files_only: bool = True,
+):
     """Load a VisualPrimitiveVLM (base or adapter)."""
     print(f"  Loading model: {model_path}")
-    model = VisualPrimitiveVLM.from_pretrained(
+    return load_inference_model(
         model_path,
-        device_map=device,
+        device,
         load_in_4bit=load_in_4bit,
-        freeze_vision_tower=True,
+        local_files_only=local_files_only,
     )
-    model.eval()
-    return model
 
 
 # ---------------------------------------------------------------------------
@@ -163,25 +177,17 @@ def run_inference(model, image_path: str, prompt: str, max_new_tokens: int = 256
     text = tokenizer.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
 
     # Load processor from base model path (handles adapter dirs)
-    from transformers import AutoProcessor
-    processor_path = getattr(model, "base_model_path", tokenizer.name_or_path)
-    try:
-        processor = AutoProcessor.from_pretrained(processor_path, trust_remote_code=True)
-    except Exception:
-        processor = None
-
-    if processor is not None:
-        image = Image.open(image_path).convert("RGB")
-        inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
-    else:
-        from data.transforms import ImageTransform
-        transform = ImageTransform(image_size=224)
-        image = Image.open(image_path).convert("RGB")
-        pixel_values = transform(image).unsqueeze(0)
-        encoded = tokenizer(text, return_tensors="pt", padding=True, truncation=True, max_length=512)
-        inputs = {**encoded, "pixel_values": pixel_values}
-
-    inputs = {k: v.to(model.vlm.device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+    processor = load_inference_processor(
+        model,
+        local_files_only=model.local_files_only,
+    )
+    image = Image.open(image_path).convert("RGB")
+    inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
+    inputs = {
+        k: v.to(model.device)
+        for k, v in inputs.items()
+        if isinstance(v, torch.Tensor)
+    }
 
     with torch.no_grad():
         output_ids = model.vlm.generate(
@@ -463,13 +469,23 @@ def run_single_test(args) -> List[GroundingResult]:
     print("MODE: Single Image Comparison")
     print("=" * 60)
 
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    device = args.runtime.device
 
     print("\n[1/4] Loading BASE model...")
-    base_model = load_model(args.base_model, str(device), args.load_in_4bit)
+    base_model = load_model(
+        args.base_model,
+        device,
+        args.load_in_4bit,
+        local_files_only=args.local_files_only,
+    )
 
     print("\n[2/4] Loading LoRA model...")
-    lora_model = load_model(args.lora_model, str(device), args.load_in_4bit)
+    lora_model = load_model(
+        args.lora_model,
+        device,
+        args.load_in_4bit,
+        local_files_only=args.local_files_only,
+    )
 
     print("\n[3/4] Running inference...")
     base_resp = run_inference(base_model, args.image, args.prompt, args.max_new_tokens)
@@ -510,6 +526,8 @@ def run_single_test(args) -> List[GroundingResult]:
     with open(out_dir / "results.json", "w", encoding="utf-8") as f:
         json.dump([asdict(result)], f, ensure_ascii=False, indent=2)
 
+    release_inference_model(base_model, device)
+    release_inference_model(lora_model, device)
     return [result]
 
 
@@ -519,7 +537,7 @@ def run_coco_test(args, with_metrics: bool = True) -> List[GroundingResult]:
     print(f"MODE: COCO {'Random' if not with_metrics else 'Full'} Evaluation")
     print("=" * 60)
 
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    device = args.runtime.device
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -529,10 +547,20 @@ def run_coco_test(args, with_metrics: bool = True) -> List[GroundingResult]:
     print(f"  Loaded {len(samples)} samples")
 
     print("\n[1/4] Loading BASE model...")
-    base_model = load_model(args.base_model, str(device), args.load_in_4bit)
+    base_model = load_model(
+        args.base_model,
+        device,
+        args.load_in_4bit,
+        local_files_only=args.local_files_only,
+    )
 
     print("\n[2/4] Loading LoRA model...")
-    lora_model = load_model(args.lora_model, str(device), args.load_in_4bit)
+    lora_model = load_model(
+        args.lora_model,
+        device,
+        args.load_in_4bit,
+        local_files_only=args.local_files_only,
+    )
 
     print("\n[3/4] Running inference on all samples...")
     results = []
@@ -612,6 +640,8 @@ def run_coco_test(args, with_metrics: bool = True) -> List[GroundingResult]:
         args.num_samples,
     )
 
+    release_inference_model(base_model, device)
+    release_inference_model(lora_model, device)
     return results
 
 
@@ -643,13 +673,22 @@ def parse_args():
                         help="Max new tokens for generation")
     parser.add_argument("--load_in_4bit", action="store_true",
                         help="Load models in 4-bit quantization")
-    parser.add_argument("--device", type=str, default="cuda",
+    parser.add_argument("--device", type=str, default="auto",
                         help="Device to run on")
+    parser.add_argument("--allow_online", action="store_true")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    args.local_files_only = not args.allow_online
+    configure_offline_environment(args.local_files_only)
+    args.runtime = initialize_runtime(args.device)
+    validate_quantization(
+        args.runtime.device,
+        args.load_in_4bit,
+        False,
+    )
 
     if args.mode == "single":
         if not args.image:
@@ -666,6 +705,7 @@ def main():
         sys.exit(1)
 
     print("\nDone.")
+    finish_runtime(args.runtime)
 
 
 if __name__ == "__main__":
